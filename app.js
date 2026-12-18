@@ -1,4 +1,4 @@
-/* Jeu des 7 familles connecté — application (affichage, salon, réseau). */
+/* Jeu des 7 familles connecté — version « punchy » : affichage, salon, réseau, sons. */
 (function () {
   'use strict';
 
@@ -6,60 +6,89 @@
   const KIT = window.KIT;
   const CARD = Object.fromEntries(KIT.cartes.map(c => [c.id, c]));
   const FAM = KIT.familles;
-  const ALL_IDS = KIT.cartes.map(c => c.id);
   const $app = document.getElementById('app');
   const $overlay = document.getElementById('overlay');
   const $toasts = document.getElementById('toasts');
+  const $flash = document.getElementById('flash');
 
   /* ───────── utilitaires ───────── */
   const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   const configured = !!(window.CONFIG && window.CONFIG.SUPABASE_URL && window.CONFIG.SUPABASE_ANON_KEY);
-  // En mode test local, chaque onglet est un joueur distinct : identité par onglet (sessionStorage).
+  // En mode test local, chaque onglet est un joueur distinct : identité par onglet.
   const store = () => { try { return configured ? window.localStorage : window.sessionStorage; } catch (e) { return null; } };
   const load = (k, d) => { try { const v = store().getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
-  const save = (k, v) => { try { store().setItem(k, JSON.stringify(v)); } catch (e) { /* stockage indisponible */ } };
+  const save = (k, v) => { try { store().setItem(k, JSON.stringify(v)); } catch (e) { /* indisponible */ } };
   const del = k => { try { store().removeItem(k); } catch (e) { /* rien */ } };
+  const gget = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+  const gset = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* rien */ } };
   const rid = n => Array.from(crypto.getRandomValues(new Uint8Array(n)), b => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
   const roomCode = () => Array.from(crypto.getRandomValues(new Uint8Array(4)), b => 'ABCDEFGHJKLMNPQRSTUVWXYZ'[b % 24]).join('');
   const famName = f => FAM[f].nom;
-  const famLabel = f => (f === 0 || f === 1 || f === 2 ? 'Famille des ' : 'Famille ') + FAM[f].nom;
+  const famLabel = f => (f <= 2 ? 'famille des ' : 'famille ') + FAM[f].nom;
+  const famStyle = f => { const F = FAM[f]; return `--fc:${F.c};--fl:${F.cl};--fd:${F.cd}`; };
   const vibrate = p => { try { navigator.vibrate && navigator.vibrate(p); } catch (e) { /* rien */ } };
 
   /* ───────── état local ───────── */
   let pid = load('7f-pid', null);
   if (!pid) { pid = rid(10); save('7f-pid', pid); }
   let me = load('7f-me', { name: '', room: null, host: false });
-  if (!me.name) { try { me.name = localStorage.getItem('7f-name') || ''; } catch (e) { /* rien */ } }
-  let S = null;            // dernier état reçu de l'hôte
-  let ONLINE = {};         // pid → en ligne ?
-  let HOST = null;         // { s, secret, seen } si je suis l'hôte
-  let net = null;
-  let netMode = null;
-  let outbox = null;       // action en attente de confirmation
-  let seenEv = -1;         // dernier événement affiché
-  let seenGid = null;
-  let sel = { target: null, fam: null, card: null };
-  let beatTimer = null, joinedAt = 0, lastStateAt = 0;
-  let refused = null;
-  let wasIn = false;
-  let wakeLock = null;
+  if (!me.name) me.name = gget('7f-name') || '';
+  let S = null, ONLINE = {}, HOST = null, net = null, netMode = null, outbox = null;
+  let seenEv = -1, seenGid = null, wasIn = false, joinedAt = 0, lastStateAt = 0;
+  let clockOffset = 0;                         // Date.now() - horloge de l'hôte
+  let beatTimer = null, tickTimer = null, wakeLock = null;
+  let duel = null;                             // { key, openedAt, answered }
+  let muted = gget('7f-mute') === '1';
+  const hostNow = () => Date.now() - clockOffset;
 
   const params = new URLSearchParams(location.search);
   const urlRoom = (params.get('room') || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
 
+  /* ───────── sons (synthèse, aucun fichier) ───────── */
+  let actx = null;
+  function audio() {
+    if (muted) return null;
+    try {
+      if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+      if (actx.state === 'suspended') actx.resume();
+      return actx;
+    } catch (e) { return null; }
+  }
+  function tone(notes, type, gain) {
+    const a = audio(); if (!a) return;
+    let t = a.currentTime;
+    notes.forEach(([f, d]) => {
+      const o = a.createOscillator(), g = a.createGain();
+      o.type = type || 'triangle'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(gain || 0.18, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+      o.connect(g).connect(a.destination); o.start(t); o.stop(t + d + 0.02);
+      t += d * 0.85;
+    });
+  }
+  const SFX = {
+    turn: () => tone([[660, .09], [990, .14]], 'sine', .2),
+    duel: () => tone([[220, .08], [330, .08], [440, .16]], 'square', .08),
+    win: () => tone([[523, .08], [659, .08], [784, .08], [1047, .22]], 'triangle', .2),
+    lose: () => tone([[300, .12], [200, .28]], 'sawtooth', .08),
+    draw: () => tone([[880, .05], [740, .05], [620, .1]], 'sine', .12),
+    family: () => tone([[523, .1], [659, .1], [784, .1], [1047, .1], [784, .1], [1047, .35]], 'triangle', .22),
+    tick: () => tone([[1200, .03]], 'square', .04),
+    click: () => tone([[500, .03]], 'sine', .06)
+  };
+  const sfx = k => { try { SFX[k](); } catch (e) { /* rien */ } };
+
   /* ───────── réseau ───────── */
   async function connect(room, onMsg) {
     if (configured && window.supabase) {
-      const client = window.supabase.createClient(window.CONFIG.SUPABASE_URL, window.CONFIG.SUPABASE_ANON_KEY, {
-        realtime: { params: { eventsPerSecond: 20 } }
-      });
+      const client = window.supabase.createClient(window.CONFIG.SUPABASE_URL, window.CONFIG.SUPABASE_ANON_KEY, { realtime: { params: { eventsPerSecond: 30 } } });
       const ch = client.channel('jeu7f-' + room, { config: { broadcast: { self: false } } });
       ch.on('broadcast', { event: 'm' }, ({ payload }) => onMsg(payload));
       await new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('Délai dépassé')), 12000);
-        ch.subscribe(status => {
-          if (status === 'SUBSCRIBED') { clearTimeout(t); resolve(); }
-          else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') { clearTimeout(t); reject(new Error(status)); }
+        const t = setTimeout(() => reject(new Error('délai dépassé')), 12000);
+        ch.subscribe(st => {
+          if (st === 'SUBSCRIBED') { clearTimeout(t); resolve(); }
+          else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT') { clearTimeout(t); reject(new Error(st)); }
         });
       });
       netMode = 'online';
@@ -74,32 +103,27 @@
   function onMessage(m) {
     if (!m || typeof m !== 'object') return;
     if (HOST) { hostHandle(m); return; }
-    if (m.t === 'state' && m.s && m.s.room === me.room) applyState(m.s, m.online || {});
-    else if (m.t === 'refuse' && m.to === pid) { refused = String(m.err || 'Impossible de rejoindre.'); leave(refused); }
+    if (m.t === 'state' && m.s && m.s.room === me.room) {
+      if (typeof m.now === 'number') clockOffset = Date.now() - m.now;
+      applyState(m.s, m.online || {});
+    } else if (m.t === 'refuse' && m.to === pid) leave(String(m.err || 'Impossible de rejoindre.'));
   }
 
   /* ───────── côté hôte ───────── */
   function hostHandle(m) {
-    const s = HOST.s;
+    const s = HOST.s, now = Date.now();
     if (typeof m.pid !== 'string') return;
-    HOST.seen[m.pid] = Date.now();
+    HOST.seen[m.pid] = now;
     switch (m.t) {
       case 'hello': {
-        const name = String(m.name || 'Joueur').slice(0, 20);
-        const r = E.addPlayer(s, m.pid, name);
+        const r = E.addPlayer(s, m.pid, String(m.name || 'Joueur').slice(0, 20));
         if (!r.ok) { net.send({ t: 'refuse', to: m.pid, err: r.err }); return; }
         break;
       }
-      case 'ask':
-        E.ask(s, HOST.secret, KIT, m.pid, String(m.target), String(m.card), Math.random);
-        break;
-      case 'answer':
-        E.answer(s, HOST.secret, m.pid, m.choice);
-        break;
-      case 'ping':
-        return;
-      default:
-        return;
+      case 'ask': E.ask(s, HOST.secret, KIT, m.pid, String(m.target), String(m.card), Math.random, now); break;
+      case 'answer': E.answer(s, HOST.secret, m.pid, m.choice, m.ms, now); break;
+      case 'ping': return;
+      default: return;
     }
     hostCommit();
   }
@@ -113,16 +137,13 @@
   function hostCommit() {
     save('7f-host-' + HOST.s.room, { s: HOST.s, secret: HOST.secret });
     const online = hostOnline();
-    if (net) net.send({ t: 'state', s: HOST.s, online });
+    if (net) net.send({ t: 'state', s: HOST.s, online, now: Date.now() });
     applyState(HOST.s, online);
   }
 
-  function hostAct(m) { m.pid = pid; hostHandle(m); }
-
-  /* ───────── actions du joueur ───────── */
   function act(m) {
-    if (HOST) { hostAct(m); return; }
     m.pid = pid;
+    if (HOST) { hostHandle(m); return; }
     outbox = { m, seq: S ? S.seq : -1, tries: 0 };
     net && net.send(m);
   }
@@ -130,81 +151,64 @@
   /* ───────── réception d'état ───────── */
   function applyState(s, online) {
     if (!HOST && S && s.gid === S.gid && s.seq < S.seq) return;
-    if (!HOST && !s.players.some(p => p.id === pid) && s.phase === 'lobby' && !wasIn) return; // ma demande n'est pas encore traitée
+    const inGame = s.players.some(p => p.id === pid);
+    if (!HOST && !inGame && s.phase === 'lobby' && !wasIn) return; // ma demande n'est pas encore traitée
     const prev = S;
     const newGame = !prev || s.gid !== seenGid;
-    S = s; ONLINE = online || {};
-    lastStateAt = Date.now();
+    S = s; ONLINE = online || {}; lastStateAt = Date.now();
     if (outbox && s.seq !== outbox.seq) outbox = null;
-    if (newGame) {
-      seenGid = s.gid;
-      // en arrivant (ou en revenant) en cours de partie, on ne rejoue pas l'historique
-      seenEv = (!prev && s.phase !== 'lobby') ? s.evSeq : 0;
-      sel = { target: null, fam: null, card: null };
-    }
-    const inGame = s.players.some(p => p.id === pid);
+    if (newGame) { seenGid = s.gid; seenEv = (!prev && s.phase !== 'lobby') ? s.evSeq : 0; }
     if (inGame) wasIn = true;
-    if (!inGame && !HOST && (wasIn || s.phase !== 'lobby')) {
-      leave(wasIn ? 'L’hôte t’a retiré de la partie.' : 'Cette partie a déjà commencé sans toi.');
-      return;
-    }
-    // nettoie une sélection devenue impossible
-    if (s.phase === 'play') {
-      const hand = s.hands[pid] || [];
-      if (sel.card && hand.includes(sel.card)) sel.card = null;
-      if (sel.fam != null && !hand.some(c => E.famOf(c) === sel.fam)) { sel.fam = null; sel.card = null; }
-    }
+    if (!inGame && !HOST) { leave(wasIn ? 'L’hôte t’a retiré de la partie.' : 'Cette partie a déjà commencé sans toi.'); return; }
     const fresh = s.events.filter(e => e.seq > seenEv);
     if (fresh.length) seenEv = fresh[fresh.length - 1].seq;
     render();
+    syncDuel();
     fresh.forEach(showEvent);
     keepAwake(s.phase === 'play');
   }
 
-  /* ───────── cycle de vie du salon ───────── */
+  /* ───────── salon ───────── */
   async function enterRoom(room, asHost) {
     me.room = room; me.host = !!asHost; save('7f-me', me);
-    refused = null; wasIn = false; S = null; seenEv = -1; seenGid = null; joinedAt = Date.now();
+    wasIn = false; S = null; seenEv = -1; seenGid = null; joinedAt = Date.now(); clockOffset = 0;
     history.replaceState(null, '', location.pathname + '?room=' + room);
     renderWaiting('Connexion au salon ' + room + '…');
-    try {
-      net = await connect(room, onMessage);
-    } catch (e) {
-      renderWaiting('Connexion impossible (' + esc(e.message) + '). Vérifiez le réseau puis réessayez.', true);
-      return;
-    }
+    try { net = await connect(room, onMessage); }
+    catch (e) { renderWaiting('Connexion impossible (' + e.message + '). Vérifiez le réseau puis réessayez.', true); return; }
     if (asHost) {
       const saved = load('7f-host-' + room, null);
-      if (saved && saved.s && saved.s.hostId === pid) HOST = { s: saved.s, secret: saved.secret || {}, seen: {} };
-      else HOST = { s: E.newGame(room, { id: pid, name: me.name }), secret: {}, seen: {} };
+      HOST = (saved && saved.s && saved.s.v === 2 && saved.s.hostId === pid) ? { s: saved.s, secret: saved.secret || {}, seen: {} }
+        : { s: E.newGame(room, { id: pid, name: me.name }), secret: {}, seen: {} };
       hostCommit();
-    } else {
-      net.send({ t: 'hello', pid, name: me.name });
-    }
+      clearInterval(tickTimer);
+      tickTimer = setInterval(() => { if (HOST && E.tick(HOST.s, HOST.secret, Math.random, Date.now())) hostCommit(); }, 250);
+    } else net.send({ t: 'hello', pid, name: me.name });
     clearInterval(beatTimer);
-    beatTimer = setInterval(heartbeat, 4000);
+    beatTimer = setInterval(heartbeat, 3000);
   }
 
   function heartbeat() {
     if (!net) return;
-    if (HOST) {
-      HOST.beat = (HOST.beat || 0) + 1;
-      if (HOST.beat % 2 === 0) net.send({ t: 'state', s: HOST.s, online: hostOnline() });
+    if (HOST) { HOST.beat = (HOST.beat || 0) + 1; if (HOST.beat % 2 === 0) net.send({ t: 'state', s: HOST.s, online: hostOnline(), now: Date.now() }); return; }
+    if (!S) {
+      net.send({ t: 'hello', pid, name: me.name });
+      const late = Date.now() - joinedAt > 9000;
+      renderWaiting(late ? 'Aucune partie trouvée pour le code ' + me.room + '. L’hôte doit garder le jeu ouvert.' : 'Connexion au salon ' + me.room + '…', late);
       return;
     }
-    if (!S) { net.send({ t: 'hello', pid, name: me.name }); renderWaiting(Date.now() - joinedAt > 9000 ? 'Aucune partie trouvée pour le code ' + me.room + '. L’hôte doit garder le jeu ouvert sur son téléphone.' : 'Connexion au salon ' + me.room + '…', Date.now() - joinedAt > 9000); return; }
     if (outbox && outbox.tries < 6) { outbox.tries++; net.send(outbox.m); }
     net.send({ t: 'ping', pid });
-    if (Date.now() - lastStateAt > 20000) net.send({ t: 'hello', pid, name: me.name });
+    if (Date.now() - lastStateAt > 15000) net.send({ t: 'hello', pid, name: me.name });
   }
 
   function leave(msg) {
-    clearInterval(beatTimer);
+    clearInterval(beatTimer); clearInterval(tickTimer);
     if (net) { try { net.close(); } catch (e) { /* rien */ } }
-    net = null; HOST = null; S = null; outbox = null;
+    net = null; HOST = null; S = null; outbox = null; duel = null;
     me.room = null; me.host = false; save('7f-me', me);
     history.replaceState(null, '', location.pathname);
-    keepAwake(false);
+    closeModal(); keepAwake(false);
     renderHome(msg);
   }
 
@@ -224,32 +228,34 @@
     if (HOST) hostCommit();
   });
 
-  /* ───────── rendu : briques ───────── */
+  /* ───────── briques d'affichage ───────── */
   const nameOf = id => { const p = S && S.players.find(x => x.id === id); return p ? p.name : '?'; };
-  const who = id => id === pid ? 'Tu' : esc(nameOf(id));
-  const whoObj = id => id === pid ? 'toi' : esc(nameOf(id));
+  const nm = id => id === pid ? 'Tu' : esc(nameOf(id));
+  const nmObj = id => id === pid ? 'toi' : esc(nameOf(id));
+  const verb = (id, tu, il) => id === pid ? tu : il;
 
-  function famStyle(f) { const F = FAM[f]; return `--fc:${F.c};--fl:${F.cl};--fd:${F.cd}`; }
-
-  function cardFull(c, opts) {
-    opts = opts || {};
-    const args = c.args.map(a => `<li class="${opts.good === a ? 'good' : ''}">${esc(a)}</li>`).join('');
+  function cardFull(c, good) {
     return `<article class="card" style="${famStyle(c.f)}">
       <header class="card-h"><span class="card-name">${esc(c.nom)}</span><span class="card-num">${c.n}</span><span class="card-fam">${esc(famLabel(c.f))}</span></header>
       <p class="card-idee">${esc(c.idee)}</p>
       <img class="card-img" src="img/${c.id}.webp" alt="" loading="lazy">
-      ${opts.hideArgs ? '' : `<ul class="card-args">${args}</ul>`}
+      <ul class="card-args">${c.args.map(a => `<li class="${good === a ? 'good' : ''}">${esc(a)}</li>`).join('')}</ul>
     </article>`;
   }
 
-  function miniCard(id, extra) {
+  function miniCard(id) {
     const c = CARD[id];
-    return `<button class="mini" style="${famStyle(c.f)}" data-act="view" data-card="${c.id}" ${extra || ''}>
+    return `<button class="mini" style="${famStyle(c.f)}" data-act="view" data-card="${c.id}">
       <img src="img/${c.id}.webp" alt="" loading="lazy"><span class="mini-n">${c.n}</span><span class="mini-name">${esc(c.nom)}</span></button>`;
   }
 
+  function timerBar(deadline, total, cls) {
+    if (!deadline) return '';
+    return `<div class="tbar ${cls || ''}"><i data-deadline="${deadline}" data-total="${total}"></i></div>`;
+  }
+
   function openModal(html, cls) {
-    $overlay.innerHTML = `<div class="modal ${cls || ''}" role="dialog" aria-modal="true"><button class="close" data-act="close" aria-label="Fermer">✕</button>${html}</div>`;
+    $overlay.innerHTML = `<div class="modal ${cls || ''}" role="dialog" aria-modal="true">${cls && cls.includes('duel') ? '' : '<button class="close" data-act="close" aria-label="Fermer">✕</button>'}${html}</div>`;
     $overlay.hidden = false;
   }
   function closeModal() { $overlay.hidden = true; $overlay.innerHTML = ''; }
@@ -260,60 +266,137 @@
     el.innerHTML = html;
     el.addEventListener('click', () => el.remove());
     $toasts.appendChild(el);
-    while ($toasts.children.length > 3) $toasts.firstChild.remove();
-    setTimeout(() => el.classList.add('out'), ms || 4200);
-    setTimeout(() => el.remove(), (ms || 4200) + 400);
+    while ($toasts.children.length > 2) $toasts.firstChild.remove();
+    setTimeout(() => el.classList.add('out'), ms || 3200);
+    setTimeout(() => el.remove(), (ms || 3200) + 400);
   }
 
-  /* ───────── événements de partie ───────── */
+  /* Flash plein écran, non bloquant, en file d'attente */
+  const flashQ = [];
+  let flashing = false;
+  function flash(big, sub, cls, ms) {
+    flashQ.push({ big, sub, cls, ms: ms || 1500 });
+    if (flashQ.length > 3) flashQ.splice(0, flashQ.length - 3);
+    if (!flashing) nextFlash();
+  }
+  function nextFlash() {
+    const f = flashQ.shift();
+    if (!f) { flashing = false; $flash.hidden = true; return; }
+    flashing = true;
+    $flash.className = 'flash ' + (f.cls || '');
+    $flash.innerHTML = `<div class="flash-in"><div class="flash-big">${f.big}</div>${f.sub ? `<div class="flash-sub">${f.sub}</div>` : ''}</div>`;
+    $flash.hidden = false;
+    void $flash.offsetWidth; $flash.classList.add('on');
+    setTimeout(nextFlash, f.ms);
+  }
+
+  /* ───────── événements ───────── */
   function showEvent(e) {
     const c = e.card ? CARD[e.card] : null;
-    const cardTxt = c ? `<b>${esc(c.nom)}</b> (${esc(famName(c.f))})` : '';
+    const cn = c ? `<b>${esc(c.nom)}</b>` : '';
+    const involved = e.actor === pid || e.target === pid;
     switch (e.type) {
-      case 'start': toast('🃏 La partie commence ! ' + (e.actor === pid ? '<b>C’est toi qui ouvres.</b>' : 'Premier tour : <b>' + esc(nameOf(e.actor)) + '</b>'), 'info'); break;
+      case 'start':
+        flash('C’est parti !', 'En jeu : ' + e.fams.map(f => esc(famName(f))).join(' · '), 'go', 2000); sfx('win'); break;
       case 'turn':
-        if (e.actor === pid) { toast('👉 <b>À toi de jouer !</b>', 'me'); vibrate([80, 60, 80]); }
+        if (e.actor === pid) { flash('À toi !', '', 'me', 900); sfx('turn'); vibrate([60, 40, 60]); }
         break;
-      case 'ask':
-        if (!e.has) break;
-        if (e.target === pid) { toast(`🙋 <b>${esc(nameOf(e.actor))}</b> te demande ${cardTxt}. Tu l’as : il ou elle doit maintenant trouver le bon argument.`, 'me', 6000); vibrate(200); }
-        else if (e.actor !== pid) toast(`${esc(nameOf(e.actor))} demande ${cardTxt} à ${esc(nameOf(e.target))} et doit trouver le bon argument.`, 'info');
+      case 'duel':
+        sfx('duel');
+        if (e.target === pid) vibrate([120, 60, 120]);
+        if (!involved) toast(`⚔️ <b>Duel !</b> ${esc(nameOf(e.actor))} réclame ${cn} à ${esc(nameOf(e.target))}`, 'info', 2600);
         break;
       case 'draw':
-        if (e.actor === pid) toast(`🂠 <b>Pioche !</b> ${esc(nameOf(e.target))} n’a pas ${cardTxt}.`, 'me');
-        else toast(`🂠 ${esc(nameOf(e.actor))} a demandé ${cardTxt} à ${whoObj(e.target)} : <b>pioche !</b>`, 'info');
+        if (e.actor === pid) { flash('Pioche !', `${esc(nameOf(e.target))} n’a pas ${cn}`, 'draw', 1300); sfx('draw'); }
+        else toast(`🂠 ${nmObj(e.target) === 'toi' ? 'Tu n’avais pas' : esc(nameOf(e.target)) + ' n’a pas'} ${cn} : ${esc(nameOf(e.actor))} pioche.`, 'info', 2200);
         break;
       case 'goodDraw':
-        toast(`🍀 <b>Bonne pioche !</b> ${who(e.actor)} ${e.actor === pid ? 'as' : 'a'} tiré ${cardTxt} et ${e.actor === pid ? 'rejoues' : 'rejoue'}.`, 'good');
+        flash('🍀 Bonne pioche !', `${nm(e.actor)} ${verb(e.actor, 'tires', 'tire')} ${cn} et ${verb(e.actor, 'rejoues', 'rejoue')}`, 'good', 1500); sfx('win'); break;
+      case 'duelWon':
+        flash(`⚡ ${nm(e.actor)} ${verb(e.actor, 'dégaines', 'dégaine')} !`, `${cn} ${e.actor === pid ? 'est à toi' : 'passe chez ' + esc(nameOf(e.actor))} · +${e.pts}${e.combo ? ' 🔥 COMBO' : ''}`, e.actor === pid ? 'good' : e.target === pid ? 'bad' : 'neutral', 1600);
+        sfx(e.actor === pid ? 'win' : e.target === pid ? 'lose' : 'draw');
         break;
-      case 'nodeck':
-        toast(`La pioche est vide : le tour passe.`, 'info');
-        break;
-      case 'won':
-      case 'missed': {
-        const won = e.type === 'won';
-        const title = won ? `✅ ${who(e.actor)} ${e.actor === pid ? 'as' : 'a'} dégainé le bon argument` : (e.actor === pid ? '❌ Raté, ce n’était pas le bon argument' : `❌ ${esc(nameOf(e.actor))} s’est trompé·e d’argument`);
-        const sub = won ? `${cardTxt} passe ${e.actor === pid ? 'dans ta main' : 'chez ' + esc(nameOf(e.actor))}.` : `${cardTxt} reste ${e.target === pid ? 'dans ta main' : 'chez ' + esc(nameOf(e.target))}.`;
-        if (e.actor === pid || e.target === pid) {
-          openModal(`<div class="result ${won ? 'ok' : 'ko'}"><h2>${title}</h2><p>${sub}</p>
-            <p class="label">Le bon argument face à « ${esc(c.idee)} » :</p><blockquote>${esc(e.good || '')}</blockquote>
-            <button class="btn primary" data-act="close">Continuer</button></div>`, 'sheet');
-          vibrate(won ? [60, 40, 60] : 300);
-        } else toast(`${title}. ${sub}`, won ? 'good' : 'info', 5000);
+      case 'duelDef': {
+        const keep = e.target === pid ? `Tu gardes ${cn}` : `${esc(nameOf(e.target))} garde ${cn}`;
+        const sn = e.stolen ? esc(CARD[e.stolen].nom) : '';
+        const steal = !e.stolen ? '' : e.actor === pid ? ` et te vole ${sn}` : e.target === pid ? ` et tu voles ${sn} à ${esc(nameOf(e.actor))}` : ` et vole ${sn} à ${esc(nameOf(e.actor))}`;
+        flash(`🛡 ${nm(e.target)} ${verb(e.target, 'défends', 'défend')} !`, `${keep}${steal} · +${e.pts}${e.combo ? ' 🔥' : ''}`, e.target === pid ? 'good' : e.actor === pid ? 'bad' : 'neutral', 1900);
+        sfx(e.target === pid ? 'win' : e.actor === pid ? 'lose' : 'draw');
         break;
       }
+      case 'duelNone':
+        flash('😶 Personne !', `${cn} reste chez ${nmObj(e.target)}`, 'neutral', 1400); sfx('lose'); break;
       case 'posed':
-        toast(`🏆 <b>Famille complète !</b> ${who(e.actor)} ${e.actor === pid ? 'poses' : 'pose'} la ${esc(famLabel(e.fam).toLowerCase())}.`, 'good', 5500);
-        if (e.actor === pid) vibrate([100, 50, 100, 50, 200]);
+        flash('🏆 FAMILLE !', `${nm(e.actor)} ${verb(e.actor, 'poses', 'pose')} la ${esc(famLabel(e.fam))} · +${e.pts}`, e.actor === pid ? 'family' : 'neutral', 2000);
+        sfx('family'); if (e.actor === pid) vibrate([100, 50, 100, 50, 250]);
         break;
-      case 'refill':
-        if (e.actor === pid) toast('Ta main était vide : tu pioches une carte.', 'info');
-        break;
-      case 'skip':
-        toast(`⏭ L’hôte a passé le tour de ${esc(nameOf(e.actor))}.`, 'info');
-        break;
-      case 'end': break;
+      case 'timeout': toast(`⏱ Temps écoulé : ${e.actor === pid ? 'ton tour passe' : 'tour de ' + esc(nameOf(e.actor)) + ' passé'}.`, e.actor === pid ? 'me' : 'info'); break;
+      case 'refill': if (e.actor === pid) toast('Main vide : tu pioches une carte.', 'info'); break;
+      case 'nodeck': toast('La pioche est vide : le tour passe.', 'info'); break;
+      case 'skip': toast(`⏭ L’hôte a passé le tour de ${esc(nameOf(e.actor))}.`, 'info'); break;
+      case 'end': sfx('family'); break;
     }
+  }
+
+  /* ───────── duel (sur les deux téléphones concernés) ───────── */
+  function syncDuel() {
+    const p = S && S.phase === 'play' ? S.pending : null;
+    const mine = p && (p.asker === pid || p.target === pid);
+    if (!mine) {
+      if (duel) { duel = null; if (document.getElementById('duel')) closeModal(); }
+      return;
+    }
+    const key = p.asker + '|' + p.card + '|' + p.start;
+    if (!duel || duel.key !== key || !document.getElementById('duel')) {
+      const fresh = !duel || duel.key !== key;
+      duel = fresh ? { key, openedAt: performance.now(), answered: false } : duel;
+      openDuel(p);
+    }
+    updateDuel(p);
+  }
+
+  function openDuel(p) {
+    const c = CARD[p.card];
+    const amAsker = p.asker === pid;
+    const other = amAsker ? p.target : p.asker;
+    openModal(`<div id="duel" class="duelbox" style="${famStyle(c.f)}">
+      <div class="duel-h"><span class="duel-tag">⚔️ DUEL</span><span class="duel-vs">${amAsker ? 'toi' : esc(nameOf(other))} <i>vs</i> ${amAsker ? esc(nameOf(other)) : 'toi'}</span></div>
+      ${timerBar(p.deadline, E.DUEL_MS, 'duel-t')}
+      <p class="duel-role">${amAsker ? `Tu réclames <b>${esc(c.nom)}</b> à ${esc(nameOf(other))} : dégaine le bon argument avant ${esc(nameOf(other))} !` : `${esc(nameOf(other))} te réclame <b>${esc(c.nom)}</b> : défends-la ! Trouve le bon argument avant lui ou elle pour la garder.`}</p>
+      <div class="duel-card"><img src="img/${c.id}.webp" alt=""><div><b>${esc(c.nom)}</b><span>${esc(c.idee)}</span></div></div>
+      <p class="duel-q">Quel argument lui répondre ?</p>
+      <div class="duel-opts ${amAsker ? '' : 'locked'}" id="dopts">${p.options.map((o, i) => `<button class="opt" data-act="answer" data-i="${i}" ${amAsker ? '' : 'disabled'}>${esc(o)}</button>`).join('')}
+        ${amAsker ? '' : `<div class="lockmsg" id="lockmsg">La défense se prépare… <b id="lockn">2</b></div>`}</div>
+      <p class="duel-status" id="dstatus"></p>
+    </div>`, 'duel');
+    if (!amAsker) {
+      const unlockAt = duel.openedAt + E.DEF_DELAY;
+      const iv = setInterval(() => {
+        const left = Math.ceil((unlockAt - performance.now()) / 1000);
+        const box = document.getElementById('dopts');
+        if (!box) { clearInterval(iv); return; }
+        const n = document.getElementById('lockn'); if (n) n.textContent = Math.max(left, 0);
+        if (left <= 0) {
+          clearInterval(iv);
+          box.classList.remove('locked');
+          const lm = document.getElementById('lockmsg'); if (lm) lm.remove();
+          if (!duel || !duel.answered) box.querySelectorAll('.opt').forEach(b => { b.disabled = false; });
+          sfx('tick');
+        }
+      }, 100);
+    }
+  }
+
+  function updateDuel(p) {
+    const st = document.getElementById('dstatus'); if (!st) return;
+    const other = p.asker === pid ? p.target : p.asker;
+    const os = p.status[other], ms = p.status[pid];
+    let t = '';
+    if (ms === 'ko') t = '❌ Mauvais argument… ' + (os ? '' : 'en attente de ' + esc(nameOf(other)) + '.');
+    else if (ms === 'ok') t = '✅ Bonne réponse envoyée ! Verdict…';
+    if (os === 'ko') t += ` <span class="o">${esc(nameOf(other))} s’est trompé·e !</span>`;
+    else if (os === 'ok') t += ` <span class="o">${esc(nameOf(other))} a répondu…</span>`;
+    st.innerHTML = t;
   }
 
   /* ───────── écrans ───────── */
@@ -326,169 +409,147 @@
     $app.innerHTML = `<section class="screen home">
       <img class="cover" src="img/cover.webp" alt="Le jeu des 7 familles">
       ${msg ? `<p class="alert">${esc(msg)}</p>` : ''}
-      ${configured ? '' : `<p class="alert warn"><b>Mode test local.</b> Le salon en ligne n’est pas configuré (fichier <code>config.js</code>) : les joueurs doivent être des onglets du même navigateur.</p>`}
+      ${configured ? '' : `<p class="alert warn"><b>Mode test local.</b> Salon en ligne non configuré (<code>config.js</code>) : les joueurs doivent être des onglets du même navigateur.</p>`}
       <label class="field">Ton prénom<input id="name" maxlength="20" autocomplete="nickname" value="${esc(me.name)}" placeholder="ex. Camille"></label>
       ${urlRoom ? `<button class="btn primary big" data-act="join">Rejoindre la partie <b>${esc(urlRoom)}</b></button>
         <button class="btn" data-act="create">Créer une autre partie</button>` :
         `<button class="btn primary big" data-act="create">Créer une partie</button>
         <div class="join-row"><input id="code" maxlength="4" placeholder="CODE" autocapitalize="characters" autocomplete="off"><button class="btn" data-act="join">Rejoindre</button></div>`}
       <button class="btn ghost" data-act="cards">📚 Consulter les 42 cartes</button>
-      <details class="rules"><summary>Règles du jeu</summary>
+      <details class="rules"><summary>Règles express</summary>
         <ol>
-          <li>L’hôte crée la partie ; les autres scannent le QR code (2 à 6 joueurs).</li>
-          <li>À ton tour, demande à un joueur une carte d’une famille dont tu as déjà au moins une carte.</li>
-          <li>S’il l’a, tu dois <b>dégainer le bon argument</b> parmi trois pour la gagner, puis tu rejoues. Si tu te trompes, la carte reste chez lui et le tour passe.</li>
-          <li>S’il ne l’a pas : « Pioche ! ». Si tu tires la carte demandée, tu rejoues.</li>
-          <li>Une famille complète se pose automatiquement. Quand les 7 sont posées, celui qui en a le plus gagne.</li>
+          <li>L’hôte crée la partie et choisit le format : Express (3 familles), Standard (5) ou Complète (7). Les autres scannent le QR code.</li>
+          <li>À ton tour (20 s), touche la carte que tu veux dans une famille que tu as déjà commencée.</li>
+          <li>Si l’autre l’a : <b>DUEL</b> sur vos deux téléphones, 10 s. Le premier qui dégaine le bon argument gagne. Celui qui défend démarre 2 s après.</li>
+          <li>Tu gagnes : la carte est à toi, tu rejoues. Il défend : il la garde, et si tu t’es trompé il te vole une carte.</li>
+          <li>Il ne l’a pas : pioche. Bonne pioche = tu rejoues. 👁 indique les cartes dont tout le monde a vu le propriétaire.</li>
+          <li>Points : bon argument +1 (+2 en série 🔥), famille posée +3. Le plus haut score gagne.</li>
         </ol></details>
     </section>`;
-  }
-
-  function playersStrip() {
-    return `<div class="players">${S.players.map(p => {
-      const on = ONLINE[p.id] !== false;
-      const n = (S.hands[p.id] || []).length, f = (S.posed[p.id] || []).length;
-      return `<div class="pl ${S.turn === p.id ? 'turn' : ''} ${on ? '' : 'off'} ${p.id === pid ? 'me' : ''}">
-        <span class="pl-name">${esc(p.name)}${p.id === pid ? ' (toi)' : ''}${p.id === S.hostId ? ' 👑' : ''}</span>
-        <span class="pl-stats">🂠 ${n} · ★ ${f}</span></div>`;
-    }).join('')}</div>`;
   }
 
   function renderLobby() {
     const url = location.origin + location.pathname + '?room=' + S.room;
     const isHost = !!HOST;
+    const st = S.settings;
     $app.innerHTML = `<section class="screen lobby">
       <h1>Salle d’attente</h1>
-      <p class="code-label">Code de la partie</p>
       <div class="code">${esc(S.room)}</div>
       <div class="qr" id="qr"></div>
-      <p class="small">Les autres joueurs scannent ce QR code avec l’appareil photo de leur téléphone${netMode === 'local' ? ' — <b>mode test local : ouvre plutôt le lien dans un autre onglet</b>' : ''}.</p>
-      <div class="row"><button class="btn" data-act="share">Partager le lien</button></div>
+      <p class="small">Scanne avec l’appareil photo${netMode === 'local' ? ' — <b>mode test : ouvre le lien dans un autre onglet</b>' : ''}.</p>
+      <button class="btn" data-act="share">Partager le lien</button>
+      <h2>Format</h2>
+      <div class="modes">${Object.entries(E.MODES).map(([k, m]) => `<button class="mode ${st.mode === k ? 'on' : ''}" data-act="mode" data-m="${k}" ${isHost ? '' : 'disabled'}><b>${m.label}</b><span>${m.fams} familles · ${m.duree}</span></button>`).join('')}</div>
+      <div class="chrono"><span>⏱ Chrono 20 s par tour</span>
+        <button class="sw ${st.chrono ? 'on' : ''}" data-act="chrono" ${isHost ? '' : 'disabled'} aria-pressed="${st.chrono}"><i></i></button></div>
       <h2>Joueurs (${S.players.length}/6)</h2>
       <ul class="plist">${S.players.map(p => `<li><span>${esc(p.name)}${p.id === pid ? ' (toi)' : ''}${p.id === S.hostId ? ' 👑' : ''}</span>
         ${isHost && p.id !== pid ? `<button class="x" data-act="kick" data-id="${esc(p.id)}" aria-label="Retirer">✕</button>` : ''}</li>`).join('')}</ul>
-      ${isHost ? `<button class="btn primary big" data-act="start" ${S.players.length < 2 ? 'disabled' : ''}>Lancer la partie</button>
-        ${S.players.length < 2 ? '<p class="small">Il faut au moins 2 joueurs.</p>' : ''}` : '<p class="wait">En attente du lancement par l’hôte…</p>'}
+      ${isHost ? `<button class="btn primary big" data-act="start" ${S.players.length < 2 ? 'disabled' : ''}>Lancer la partie</button>${S.players.length < 2 ? '<p class="small">Il faut au moins 2 joueurs.</p>' : ''}`
+        : '<p class="wait">L’hôte va lancer la partie…</p>'}
       <button class="btn ghost" data-act="quit">Quitter</button>
     </section>`;
     const box = document.getElementById('qr');
-    if (window.qrcode) {
-      const q = window.qrcode(0, 'M'); q.addData(url); q.make();
-      box.innerHTML = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
-    } else box.innerHTML = `<p class="small">${esc(url)}</p>`;
+    if (window.qrcode) { const q = window.qrcode(0, 'M'); q.addData(url); q.make(); box.innerHTML = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true }); }
+    else box.innerHTML = `<p class="small">${esc(url)}</p>`;
     box.dataset.url = url;
   }
 
-  function askPanel() {
-    const hand = S.hands[pid] || [];
+  function scoreboard() {
+    return `<div class="players">${S.players.map(p => {
+      const on = ONLINE[p.id] !== false, st = (S.streak || {})[p.id] || 0;
+      return `<div class="pl ${S.turn === p.id ? 'turn' : ''} ${on ? '' : 'off'} ${p.id === pid ? 'me' : ''}">
+        <span class="pl-name">${esc(p.name)}${p.id === S.hostId ? ' 👑' : ''}${st >= 2 ? ' 🔥' : ''}</span>
+        <span class="pl-score">${S.scores[p.id] || 0}<small> pts</small></span>
+        <span class="pl-stats">🂠 ${(S.hands[p.id] || []).length} · ${(S.posed[p.id] || []).map(f => `<i class="d" style="${famStyle(f)}"></i>`).join('') || '—'}</span></div>`;
+    }).join('')}</div>`;
+  }
+
+  function actionPanel() {
     const p = S.pending;
     if (p) {
       const c = CARD[p.card];
-      if (p.asker === pid) return `<div class="panel me"><p>Trouve le bon argument pour gagner <b>${esc(c.nom)}</b>…</p><button class="btn primary" data-act="quiz">Répondre</button></div>`;
-      if (p.target === pid) return `<div class="panel me"><p><b>${esc(nameOf(p.asker))}</b> t’a demandé <b>${esc(c.nom)}</b> (${esc(famName(c.f))}). Tu l’as : on attend sa réponse.</p>
-        <p class="small">À voix haute : « ${esc(c.idee)} »</p></div>`;
-      return `<div class="panel"><p><b>${esc(nameOf(p.asker))}</b> a demandé <b>${esc(c.nom)}</b> (${esc(famName(c.f))}) à <b>${esc(nameOf(p.target))}</b>… réponse en cours.</p></div>`;
+      const st = id => p.status[id] === 'ok' ? '✅' : p.status[id] === 'ko' ? '❌' : '…';
+      return `<div class="panel duelwatch">${timerBar(p.deadline, E.DUEL_MS)}
+        <p>⚔️ <b>${esc(nameOf(p.asker))}</b> ${st(p.asker)} <i>vs</i> <b>${esc(nameOf(p.target))}</b> ${st(p.target)} pour <b>${esc(c.nom)}</b></p>
+        <p class="small">« ${esc(c.idee)} »</p></div>`;
     }
     if (S.turn !== pid) {
       const off = ONLINE[S.turn] === false;
-      return `<div class="panel"><p>Au tour de <b>${esc(nameOf(S.turn))}</b>${off ? ' (déconnecté·e)' : ''}.</p>
+      return `<div class="panel">${timerBar(S.turnDeadline, E.TURN_MS)}<p>Au tour de <b>${esc(nameOf(S.turn))}</b>${off ? ' (déconnecté·e)' : ''}…</p>
         ${HOST ? `<button class="btn ghost small-btn" data-act="skip">Passer son tour</button>` : ''}</div>`;
     }
-    const others = S.players.filter(x => x.id !== pid);
-    const sent = outbox && !HOST;
-    if (sent) return `<div class="panel me ask"><h2>Demande envoyée…</h2><p class="small">Réponse dans un instant.</p></div>`;
-    const fams = [...new Set(hand.map(E.famOf))].sort((a, b) => a - b);
-    const crumbs = sel.fam == null ? '' : `<div class="crumbs">
-        <button class="crumb" style="${famStyle(sel.fam)}" data-act="back1">${esc(famName(sel.fam))} ✎</button>
-        ${sel.card ? `<button class="crumb" style="${famStyle(sel.fam)}" data-act="back2">${esc(CARD[sel.card].nom)} ✎</button>` : ''}</div>`;
-    // Étape 1 : la famille
-    if (sel.fam == null) {
-      return `<div class="panel me ask" id="askpanel">
-        <h2>À toi ! <span class="stepno">1/3</span></h2>
-        <p class="q">Dans quelle famille veux-tu une carte ?</p>
-        <div class="famgrid">${fams.map(f => {
-          const k = hand.filter(c => E.famOf(c) === f).length;
-          return `<button class="famtile" style="${famStyle(f)}" data-act="selF" data-f="${f}"><b>${esc(famName(f))}</b><span>tu en as ${k}/6</span></button>`;
-        }).join('')}</div></div>`;
-    }
-    // Étape 2 : la carte
-    if (!sel.card) {
-      const missing = KIT.cartes.filter(c => c.f === sel.fam && !hand.includes(c.id));
-      return `<div class="panel me ask" id="askpanel">
-        <h2>À toi ! <span class="stepno">2/3</span></h2>${crumbs}
-        <p class="q">Quelle carte demandes-tu ?</p>
-        <div class="wanted">${missing.map(c => `<button class="want" style="${famStyle(c.f)}" data-act="selC" data-card="${c.id}">
-          <img src="img/${c.id}.webp" alt=""><span><b>${esc(c.nom)}</b><br><small>${esc(c.idee)}</small></span></button>`).join('')}</div></div>`;
-    }
-    // Étape 3 : à qui — un appui envoie la demande
+    if (outbox && !HOST) return `<div class="panel me"><p><b>Demande envoyée…</b></p></div>`;
+    const hand = S.hands[pid] || [];
+    const fams = S.fams.filter(f => hand.some(c => E.famOf(c) === f));
     return `<div class="panel me ask" id="askpanel">
-      <h2>À toi ! <span class="stepno">3/3</span></h2>${crumbs}
-      <p class="q">À qui demandes-tu ${esc(CARD[sel.card].nom.toLowerCase())} ?</p>
-      <div class="whogrid">${others.map(o => {
-        const n = (S.hands[o.id] || []).length;
-        return `<button class="btn primary big who" data-act="askTo" data-id="${esc(o.id)}" ${n ? '' : 'disabled'}>${esc(o.name)}<small>${n ? n + ' carte' + (n > 1 ? 's' : '') : 'plus de cartes'}</small></button>`;
-      }).join('')}</div></div>`;
+      ${timerBar(S.turnDeadline, E.TURN_MS, 'me')}
+      <h2>À toi ! <small>Touche la carte que tu veux</small></h2>
+      ${fams.map(f => {
+        const missing = KIT.cartes.filter(c => c.f === f && !hand.includes(c.id));
+        const k = 6 - missing.length;
+        return `<div class="askfam" style="${famStyle(f)}"><div class="askfam-h"><span>${esc(famName(f))}</span><span>${k}/6</span></div>
+          <div class="asktiles">${missing.map(c => {
+            const holder = S.known[c.id];
+            const seen = holder && holder !== pid && (S.hands[holder] || []).includes(c.id);
+            return `<button class="atile ${seen ? 'seen' : ''}" data-act="pick" data-card="${c.id}">
+              <img src="img/${c.id}.webp" alt=""><b>${esc(c.nom)}</b><small>${esc(c.idee)}</small>
+              ${seen ? `<em>👁 ${esc(nameOf(holder))}</em>` : ''}</button>`;
+          }).join('')}</div></div>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function lastArgument() {
+    const e = [...S.events].reverse().find(x => x.type === 'duelWon' || x.type === 'duelDef' || x.type === 'duelNone');
+    if (!e) return '';
+    const c = CARD[e.card];
+    return `<button class="lastarg" style="${famStyle(c.f)}" data-act="view" data-card="${c.id}" data-good="${esc(e.good)}">
+      <span class="la-h">💬 Dernier argument dégainé · ${esc(c.nom)} ${esc(c.idee)}</span>
+      <span class="la-t">${esc(e.good)}</span></button>`;
   }
 
   function handView() {
     const hand = (S.hands[pid] || []).slice().sort();
     if (!hand.length) return `<p class="small">Ta main est vide.</p>`;
-    const byFam = {};
-    hand.forEach(id => { const f = E.famOf(id); (byFam[f] = byFam[f] || []).push(id); });
-    return Object.keys(byFam).map(Number).sort((a, b) => a - b).map(f => `<div class="famrow" style="${famStyle(f)}">
-      <div class="famrow-h"><span>${esc(famName(f))}</span><span>${byFam[f].length}/6</span></div>
-      <div class="minis">${byFam[f].map(id => miniCard(id)).join('')}</div></div>`).join('');
-  }
-
-  function posedView() {
-    const mine = S.posed[pid] || [];
-    const all = S.players.filter(p => (S.posed[p.id] || []).length);
-    if (!all.length) return '';
-    return `<h2 class="sec">Familles posées</h2><div class="posed">${all.map(p => (S.posed[p.id] || []).map(f =>
-      `<button class="posed-f" style="${famStyle(f)}" data-act="family" data-f="${f}"><b>${esc(famName(f))}</b><small>${esc(p.name)}${p.id === pid ? ' (toi)' : ''}</small></button>`).join('')).join('')}</div>
-      ${mine.length ? '' : ''}`;
+    const by = {};
+    hand.forEach(id => { const f = E.famOf(id); (by[f] = by[f] || []).push(id); });
+    return Object.keys(by).map(Number).sort((a, b) => a - b).map(f => `<div class="famrow" style="${famStyle(f)}">
+      <div class="famrow-h"><span>${esc(famName(f))}</span><span>${by[f].length}/6</span></div>
+      <div class="minis">${by[f].map(miniCard).join('')}</div></div>`).join('');
   }
 
   function renderGame() {
+    const scrollY = window.scrollY;
     $app.innerHTML = `<section class="screen game">
-      <div class="topbar"><span class="room">Partie ${esc(S.room)}</span><span class="deck">Pioche : ${S.deck.length}</span>
-        <button class="icon" data-act="cards" aria-label="Toutes les cartes">📚</button><button class="icon" data-act="menu" aria-label="Menu">⋯</button></div>
-      ${playersStrip()}
-      ${askPanel()}
-      <h2 class="sec">Ma main <small>(touche une carte pour lire ses arguments)</small></h2>
+      <div class="topbar"><span class="room">${esc(S.room)}</span><span class="deck">Pioche ${S.deck.length}</span>
+        <button class="icon" data-act="mute" aria-label="Son">${muted ? '🔇' : '🔊'}</button>
+        <button class="icon" data-act="cards" aria-label="Toutes les cartes">📚</button>
+        <button class="icon" data-act="menu" aria-label="Menu">⋯</button></div>
+      ${scoreboard()}
+      ${actionPanel()}
+      ${lastArgument()}
+      <h2 class="sec">Ma main <small>touche une carte pour lire ses arguments</small></h2>
       ${handView()}
-      ${posedView()}
     </section>`;
-    if (S.pending && S.pending.asker === pid && $overlay.hidden) openQuiz();
-    if (!S.pending && document.getElementById('quiz')) closeModal();
-  }
-
-  function openQuiz() {
-    const p = S.pending; if (!p) return;
-    const c = CARD[p.card];
-    openModal(`<div id="quiz" class="quiz" style="${famStyle(c.f)}">
-      <p class="label">${esc(nameOf(p.target))} a ${esc(c.nom.toLowerCase())} !</p>
-      <h2>${esc(c.nom)} ${esc(c.idee)}</h2>
-      <img class="card-img" src="img/${c.id}.webp" alt="">
-      <p class="label">Dégaine le bon argument :</p>
-      ${p.options.map((o, i) => `<button class="opt" data-act="answer" data-i="${i}">${esc(o)}</button>`).join('')}
-    </div>`, 'sheet');
+    if (S.turn === pid && !S.pending) window.scrollTo(0, 0); else window.scrollTo(0, scrollY);
+    tickBars();
   }
 
   function renderEnd() {
-    $toasts.innerHTML = '';
-    const rank = S.players.map(p => ({ p, n: (S.posed[p.id] || []).length })).sort((a, b) => b.n - a.n);
-    const winners = S.winner || [];
-    const iWon = winners.includes(pid);
+    const rank = S.players.map(p => ({ p, sc: S.scores[p.id] || 0, f: (S.posed[p.id] || []).length })).sort((a, b) => b.sc - a.sc || b.f - a.f);
+    const w = S.winner || [];
     $app.innerHTML = `<section class="screen end">
-      <h1>${iWon ? '🎉 Tu as gagné !' : 'Partie terminée'}</h1>
-      <p>${winners.length > 1 ? 'Égalité entre ' + winners.map(id => esc(nameOf(id))).join(' et ') : 'Victoire de <b>' + esc(nameOf(winners[0])) + '</b>'} </p>
-      <ol class="rank">${rank.map(r => `<li><b>${esc(r.p.name)}</b> — ${r.n} famille${r.n > 1 ? 's' : ''}
-        <div class="dots">${(S.posed[r.p.id] || []).map(f => `<span class="dot" style="${famStyle(f)}" title="${esc(famName(f))}"></span>`).join('')}</div></li>`).join('')}</ol>
-      ${HOST ? '<button class="btn primary big" data-act="replay">Rejouer avec les mêmes joueurs</button>' : '<p class="wait">L’hôte peut relancer une partie.</p>'}
-      <button class="btn ghost" data-act="cards">📚 Revoir les 42 cartes</button>
+      <h1>${w.includes(pid) ? '🎉 Victoire !' : 'Partie terminée'}</h1>
+      <p>${w.length > 1 ? 'Égalité : ' + w.map(id => esc(nameOf(id))).join(' et ') : 'Bravo <b>' + esc(nameOf(w[0])) + '</b> !'}</p>
+      <ol class="podium">${rank.map((r, i) => `<li class="r${i}"><span class="pos">${['🥇', '🥈', '🥉'][i] || i + 1}</span><b>${esc(r.p.name)}</b>
+        <span class="sc">${r.sc} pts</span><span class="dots">${(S.posed[r.p.id] || []).map(f => `<i class="d" style="${famStyle(f)}"></i>`).join('')}</span></li>`).join('')}</ol>
+      ${HOST ? `<div class="modes">${Object.entries(E.MODES).map(([k, m]) => `<button class="mode ${S.settings.mode === k ? 'on' : ''}" data-act="mode" data-m="${k}"><b>${m.label}</b><span>${m.fams} familles</span></button>`).join('')}</div>
+        <button class="btn primary big" data-act="replay">Revanche !</button>` : '<p class="wait">L’hôte peut lancer la revanche.</p>'}
+      <button class="btn ghost" data-act="cards">📚 Revoir les cartes</button>
       <button class="btn ghost" data-act="quit">Quitter</button>
     </section>`;
+    $toasts.innerHTML = '';
     keepAwake(false);
   }
 
@@ -497,51 +558,87 @@
     if (!S) return;
     if (S.phase === 'lobby') renderLobby();
     else if (S.phase === 'play') renderGame();
-    else renderEnd();
+    else { if (document.getElementById('duel')) closeModal(); renderEnd(); }
   }
 
-  function focusAsk() {
-    const el = document.getElementById('askpanel');
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  /* barres de temps (mises à jour sans tout redessiner) */
+  let lastTickSec = null;
+  function tickBars() {
+    const now = hostNow();
+    document.querySelectorAll('[data-deadline]').forEach(el => {
+      const d = Number(el.dataset.deadline), tot = Number(el.dataset.total);
+      const left = Math.max(0, d - now);
+      el.style.width = (100 * left / tot).toFixed(1) + '%';
+      el.parentNode.classList.toggle('hurry', left < 4000);
+    });
+    // tic-tac sur les 3 dernières secondes de MON tour ou de MON duel
+    if (S && S.phase === 'play') {
+      const d = S.pending && (S.pending.asker === pid || S.pending.target === pid) && !(S.pending.status || {})[pid] ? S.pending.deadline
+        : (!S.pending && S.turn === pid ? S.turnDeadline : null);
+      if (d) {
+        const sec = Math.ceil((d - now) / 1000);
+        if (sec <= 3 && sec > 0 && sec !== lastTickSec) { lastTickSec = sec; sfx('tick'); }
+      }
+    }
   }
+  setInterval(tickBars, 100);
 
-  /* ───────── consultation des cartes ───────── */
+  /* ───────── bibliothèque de cartes ───────── */
   const norm = t => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   const INDEX = KIT.cartes.map(c => ({ c, t: norm([c.nom, c.idee, famName(c.f), ...c.args].join(' ')) }));
-
-  function openLibrary(f) {
+  function openLibrary() {
     openModal(`<div class="lib"><h2>Les 42 cartes</h2>
       <input id="q" type="search" placeholder="Rechercher : retraite, SMIC, nucléaire…" autocomplete="off">
-      <div class="chips" id="libf"><button class="chip ${f == null ? 'on' : ''}" data-act="libF" data-f="">Toutes</button>${FAM.map((F, i) =>
-        `<button class="chip fam ${f === i ? 'on' : ''}" style="${famStyle(i)}" data-act="libF" data-f="${i}">${esc(F.nom)}</button>`).join('')}</div>
+      <div class="chips" id="libf"><button class="chip on" data-act="libF" data-f="">Toutes</button>${FAM.map((F, i) =>
+        `<button class="chip fam" style="${famStyle(i)}" data-act="libF" data-f="${i}">${esc(F.nom)}</button>`).join('')}</div>
       <div id="libres"></div></div>`, 'full');
-    $overlay.dataset.libf = f == null ? '' : String(f);
+    $overlay.dataset.libf = '';
     document.getElementById('q').addEventListener('input', libRefresh);
     libRefresh();
   }
-
   function libRefresh() {
     const q = norm((document.getElementById('q') || {}).value || '').trim();
     const f = $overlay.dataset.libf === '' ? null : Number($overlay.dataset.libf);
     const words = q.split(/\s+/).filter(Boolean);
     const res = INDEX.filter(x => (f == null || x.c.f === f) && words.every(w => x.t.includes(w)));
-    const box = document.getElementById('libres');
-    if (!box) return;
+    const box = document.getElementById('libres'); if (!box) return;
     box.innerHTML = res.length ? res.map(x => `<button class="want" style="${famStyle(x.c.f)}" data-act="view" data-card="${x.c.id}">
-      <span class="want-n">${x.c.n}</span><span><b>${esc(x.c.nom)}</b> <small>· ${esc(famName(x.c.f))}</small><br><small>${esc(x.c.idee)}</small></span></button>`).join('')
+      <img src="img/${x.c.id}.webp" alt=""><span><b>${esc(x.c.nom)}</b> <small>· ${esc(famName(x.c.f))}</small><br><small>${esc(x.c.idee)}</small></span></button>`).join('')
       : '<p class="small">Aucune carte ne correspond.</p>';
   }
 
   /* ───────── interactions ───────── */
+  function pickCard(card) {
+    const others = S.players.filter(o => o.id !== pid && (S.hands[o.id] || []).length);
+    if (!others.length) return;
+    const holder = S.known[card];
+    if (others.length === 1) { sendAsk(others[0].id, card); return; }
+    const c = CARD[card];
+    const sorted = others.slice().sort((a, b) => (b.id === holder) - (a.id === holder));
+    openModal(`<div class="who"><p class="label">${esc(famName(c.f))}</p><h2>À qui demandes-tu ${esc(c.nom.toLowerCase())} ?</h2>
+      ${sorted.map(o => `<button class="btn primary big whobtn" data-act="askTo" data-id="${esc(o.id)}" data-card="${c.id}">${esc(o.name)}${o.id === holder ? ' 👁' : ''}<small>${S.hands[o.id].length} cartes</small></button>`).join('')}</div>`, 'sheet');
+  }
+
+  function sendAsk(target, card) {
+    const err = E.canAsk(S, pid, target, card);
+    if (err) { toast(esc(err), 'info'); return; }
+    sfx('click');
+    closeModal();
+    act({ t: 'ask', target, card });
+    if (!HOST) render();
+  }
+
+  document.addEventListener('pointerdown', () => { if (!muted) audio(); }, { once: true });
+
   document.addEventListener('click', async ev => {
     const b = ev.target.closest('[data-act]');
-    if (!b) { if (ev.target === $overlay && !document.getElementById('quiz')) closeModal(); return; }
+    if (!b) { if (ev.target === $overlay && !document.getElementById('duel')) closeModal(); return; }
     const a = b.dataset.act;
     const nameInput = document.getElementById('name');
     const readName = () => {
       const n = (nameInput ? nameInput.value : me.name).trim().slice(0, 20);
-      if (!n) { nameInput && nameInput.focus(); nameInput && nameInput.classList.add('err'); return null; }
-      me.name = n; save('7f-me', me); try { localStorage.setItem('7f-name', n); } catch (e) { /* rien */ } return n;
+      if (!n) { if (nameInput) { nameInput.focus(); nameInput.classList.add('err'); } return null; }
+      me.name = n; save('7f-me', me); gset('7f-name', n); return n;
     };
     switch (a) {
       case 'create': if (readName()) enterRoom(roomCode(), true); break;
@@ -549,7 +646,7 @@
         if (!readName()) return;
         const ci = document.getElementById('code');
         const code = (urlRoom || (ci ? ci.value : '')).toUpperCase().replace(/[^A-Z]/g, '');
-        if (code.length !== 4) { ci && ci.classList.add('err'); ci && ci.focus(); return; }
+        if (code.length !== 4) { if (ci) { ci.classList.add('err'); ci.focus(); } return; }
         enterRoom(code, false); break;
       }
       case 'retry': if (me.room) enterRoom(me.room, me.host); break;
@@ -561,37 +658,37 @@
         }
         break;
       case 'share': {
-        const url = document.getElementById('qr').dataset.url;
+        const url = location.origin + location.pathname + '?room=' + S.room;
         if (navigator.share) { try { await navigator.share({ title: 'Jeu des 7 familles', text: 'Rejoins ma partie (code ' + S.room + ')', url }); } catch (e) { /* annulé */ } }
         else if (navigator.clipboard) { await navigator.clipboard.writeText(url); toast('Lien copié.', 'info'); }
         break;
       }
+      case 'mode': if (HOST) { E.setSettings(HOST.s, { mode: b.dataset.m }); hostCommit(); } break;
+      case 'chrono': if (HOST) { E.setSettings(HOST.s, { chrono: !HOST.s.settings.chrono }); hostCommit(); } break;
       case 'kick': if (HOST) { E.removePlayer(HOST.s, b.dataset.id); hostCommit(); } break;
-      case 'start': if (HOST) { const r = E.start(HOST.s, ALL_IDS, Math.random); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
-      case 'replay': if (HOST) { closeModal(); E.start(HOST.s, ALL_IDS, Math.random); hostCommit(); } break;
-      case 'skip': if (HOST && confirm('Passer le tour de ' + nameOf(S.turn) + ' ?')) { E.skip(HOST.s, HOST.secret); hostCommit(); } break;
-      case 'selF': sel.fam = Number(b.dataset.f); sel.card = null; render(); focusAsk(); break;
-      case 'selC': sel.card = b.dataset.card; render(); focusAsk(); break;
-      case 'back1': sel.fam = null; sel.card = null; render(); focusAsk(); break;
-      case 'back2': sel.card = null; render(); focusAsk(); break;
-      case 'askTo': {
-        const err = E.canAsk(S, pid, b.dataset.id, sel.card);
-        if (err) { toast(esc(err), 'info'); return; }
-        act({ t: 'ask', target: b.dataset.id, card: sel.card });
-        sel = { target: null, fam: null, card: null };
-        render();
+      case 'start': if (HOST) { const r = E.start(HOST.s, KIT, Math.random, Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
+      case 'replay': if (HOST) { E.start(HOST.s, KIT, Math.random, Date.now()); hostCommit(); } break;
+      case 'skip': if (HOST && confirm('Passer le tour de ' + nameOf(S.turn) + ' ?')) { E.skip(HOST.s, HOST.secret, Date.now()); hostCommit(); } break;
+      case 'pick': pickCard(b.dataset.card); break;
+      case 'askTo': sendAsk(b.dataset.id, b.dataset.card); break;
+      case 'answer': {
+        if (!duel || duel.answered) return;
+        duel.answered = true;
+        const ms = Math.round(performance.now() - duel.openedAt);
+        document.querySelectorAll('#duel .opt').forEach(o => { o.disabled = true; });
+        b.classList.add('picked');
+        sfx('click');
+        act({ t: 'answer', choice: Number(b.dataset.i), ms });
+        const st = document.getElementById('dstatus'); if (st) st.textContent = 'Réponse envoyée… verdict !';
         break;
       }
-      case 'quiz': openQuiz(); break;
-      case 'answer':
-        document.querySelectorAll('#quiz .opt').forEach(o => { o.disabled = true; });
-        b.classList.add('picked');
-        act({ t: 'answer', choice: Number(b.dataset.i) });
-        closeModal();
+      case 'mute':
+        muted = !muted; gset('7f-mute', muted ? '1' : '0');
+        b.textContent = muted ? '🔇' : '🔊';
+        if (!muted) sfx('click');
         break;
-      case 'view': openModal(cardFull(CARD[b.dataset.card]), 'full'); break;
-      case 'family': openModal(`<h2>${esc(famLabel(Number(b.dataset.f)))}</h2>` + KIT.cartes.filter(c => c.f === Number(b.dataset.f)).map(c => cardFull(c)).join(''), 'full'); break;
-      case 'cards': openLibrary(null); break;
+      case 'view': openModal(cardFull(CARD[b.dataset.card], b.dataset.good), 'full'); break;
+      case 'cards': openLibrary(); break;
       case 'libF': $overlay.dataset.libf = b.dataset.f; document.querySelectorAll('#libf .chip').forEach(x => x.classList.toggle('on', x === b)); libRefresh(); break;
       case 'menu':
         openModal(`<div class="menu"><h2>Partie ${esc(S.room)}</h2>
@@ -603,25 +700,20 @@
         const url = location.origin + location.pathname + '?room=' + S.room;
         let svg = '';
         if (window.qrcode) { const q = window.qrcode(0, 'M'); q.addData(url); q.make(); svg = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true }); }
-        openModal(`<div class="center"><div class="code">${esc(S.room)}</div><div class="qr">${svg}</div><p class="small">Un joueur déconnecté peut revenir en scannant ce code.</p></div>`, 'sheet');
+        openModal(`<div class="center"><div class="code">${esc(S.room)}</div><div class="qr">${svg}</div><p class="small">Un joueur déconnecté revient en scannant ce code.</p></div>`, 'sheet');
         break;
       }
-      case 'close':
-        closeModal();
-        if (S && S.pending && S.pending.asker === pid) render();
-        break;
+      case 'close': closeModal(); break;
     }
   });
 
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !$overlay.hidden && !document.getElementById('quiz')) closeModal();
-    if (e.key === 'Enter' && e.target && e.target.id === 'code') document.querySelector('[data-act="join"]').click();
+    if (e.key === 'Escape' && !$overlay.hidden && !document.getElementById('duel')) closeModal();
+    if (e.key === 'Enter' && e.target && e.target.id === 'code') { const j = document.querySelector('[data-act="join"]'); if (j) j.click(); }
   });
 
   /* ───────── démarrage ───────── */
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('sw.js').catch(() => { /* hors ligne indisponible */ });
-  }
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { /* rien */ });
   if (me.room && (!urlRoom || urlRoom === me.room)) enterRoom(me.room, me.host);
   else { if (me.room) { me.room = null; me.host = false; save('7f-me', me); } renderHome(); }
 
