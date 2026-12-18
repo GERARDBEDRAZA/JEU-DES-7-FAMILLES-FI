@@ -153,7 +153,6 @@
       const hand = s.hands[pid] || [];
       if (sel.card && hand.includes(sel.card)) sel.card = null;
       if (sel.fam != null && !hand.some(c => E.famOf(c) === sel.fam)) { sel.fam = null; sel.card = null; }
-      if (sel.target && !(s.hands[sel.target] || []).length) sel.target = null;
     }
     const fresh = s.events.filter(e => e.seq > seenEv);
     if (fresh.length) seenEv = fresh[fresh.length - 1].seq;
@@ -396,28 +395,39 @@
         ${HOST ? `<button class="btn ghost small-btn" data-act="skip">Passer son tour</button>` : ''}</div>`;
     }
     const others = S.players.filter(x => x.id !== pid);
+    const sent = outbox && !HOST;
+    if (sent) return `<div class="panel me ask"><h2>Demande envoyée…</h2><p class="small">Réponse dans un instant.</p></div>`;
     const fams = [...new Set(hand.map(E.famOf))].sort((a, b) => a - b);
-    const missing = sel.fam == null ? [] : KIT.cartes.filter(c => c.f === sel.fam && !hand.includes(c.id));
-    const ready = sel.target && sel.fam != null && sel.card;
-    const pending = outbox && !HOST;
-    return `<div class="panel me ask">
-      <h2>À toi ! Demande une carte</h2>
-      <p class="step">1. À qui ?</p>
-      <div class="chips">${others.map(o => {
+    const crumbs = sel.fam == null ? '' : `<div class="crumbs">
+        <button class="crumb" style="${famStyle(sel.fam)}" data-act="back1">${esc(famName(sel.fam))} ✎</button>
+        ${sel.card ? `<button class="crumb" style="${famStyle(sel.fam)}" data-act="back2">${esc(CARD[sel.card].nom)} ✎</button>` : ''}</div>`;
+    // Étape 1 : la famille
+    if (sel.fam == null) {
+      return `<div class="panel me ask" id="askpanel">
+        <h2>À toi ! <span class="stepno">1/3</span></h2>
+        <p class="q">Dans quelle famille veux-tu une carte ?</p>
+        <div class="famgrid">${fams.map(f => {
+          const k = hand.filter(c => E.famOf(c) === f).length;
+          return `<button class="famtile" style="${famStyle(f)}" data-act="selF" data-f="${f}"><b>${esc(famName(f))}</b><span>tu en as ${k}/6</span></button>`;
+        }).join('')}</div></div>`;
+    }
+    // Étape 2 : la carte
+    if (!sel.card) {
+      const missing = KIT.cartes.filter(c => c.f === sel.fam && !hand.includes(c.id));
+      return `<div class="panel me ask" id="askpanel">
+        <h2>À toi ! <span class="stepno">2/3</span></h2>${crumbs}
+        <p class="q">Quelle carte demandes-tu ?</p>
+        <div class="wanted">${missing.map(c => `<button class="want" style="${famStyle(c.f)}" data-act="selC" data-card="${c.id}">
+          <img src="img/${c.id}.webp" alt=""><span><b>${esc(c.nom)}</b><br><small>${esc(c.idee)}</small></span></button>`).join('')}</div></div>`;
+    }
+    // Étape 3 : à qui — un appui envoie la demande
+    return `<div class="panel me ask" id="askpanel">
+      <h2>À toi ! <span class="stepno">3/3</span></h2>${crumbs}
+      <p class="q">À qui demandes-tu ${esc(CARD[sel.card].nom.toLowerCase())} ?</p>
+      <div class="whogrid">${others.map(o => {
         const n = (S.hands[o.id] || []).length;
-        return `<button class="chip ${sel.target === o.id ? 'on' : ''}" data-act="selT" data-id="${esc(o.id)}" ${n ? '' : 'disabled'}>${esc(o.name)} <small>${n} 🂠</small></button>`;
-      }).join('')}</div>
-      <p class="step">2. Dans quelle famille ?</p>
-      <div class="chips">${fams.map(f => {
-        const k = hand.filter(c => E.famOf(c) === f).length;
-        return `<button class="chip fam ${sel.fam === f ? 'on' : ''}" style="${famStyle(f)}" data-act="selF" data-f="${f}">${esc(famName(f))} <small>${k}/6</small></button>`;
-      }).join('')}</div>
-      ${sel.fam != null ? `<p class="step">3. Quelle carte ?</p>
-      <div class="wanted">${missing.map(c => `<button class="want ${sel.card === c.id ? 'on' : ''}" style="${famStyle(c.f)}" data-act="selC" data-card="${c.id}">
-        <span class="want-n">${c.n}</span><span><b>${esc(c.nom)}</b><br><small>${esc(c.idee)}</small></span></button>`).join('')}</div>` : ''}
-      <button class="btn primary big" data-act="ask" ${ready && !pending ? '' : 'disabled'}>${ready ? `Dans la famille ${esc(famName(sel.fam))}, je demande ${esc(CARD[sel.card].nom.toLowerCase())} à ${esc(nameOf(sel.target))}` : 'Choisis un joueur, une famille et une carte'}</button>
-      ${pending ? '<p class="small">Envoi en cours…</p>' : ''}
-    </div>`;
+        return `<button class="btn primary big who" data-act="askTo" data-id="${esc(o.id)}" ${n ? '' : 'disabled'}>${esc(o.name)}<small>${n ? n + ' carte' + (n > 1 ? 's' : '') : 'plus de cartes'}</small></button>`;
+      }).join('')}</div></div>`;
   }
 
   function handView() {
@@ -490,6 +500,11 @@
     else renderEnd();
   }
 
+  function focusAsk() {
+    const el = document.getElementById('askpanel');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
   /* ───────── consultation des cartes ───────── */
   const norm = t => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   const INDEX = KIT.cartes.map(c => ({ c, t: norm([c.nom, c.idee, famName(c.f), ...c.args].join(' ')) }));
@@ -555,14 +570,15 @@
       case 'start': if (HOST) { const r = E.start(HOST.s, ALL_IDS, Math.random); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
       case 'replay': if (HOST) { closeModal(); E.start(HOST.s, ALL_IDS, Math.random); hostCommit(); } break;
       case 'skip': if (HOST && confirm('Passer le tour de ' + nameOf(S.turn) + ' ?')) { E.skip(HOST.s, HOST.secret); hostCommit(); } break;
-      case 'selT': sel.target = b.dataset.id; render(); break;
-      case 'selF': sel.fam = Number(b.dataset.f); sel.card = null; render(); break;
-      case 'selC': sel.card = b.dataset.card; render(); break;
-      case 'ask': {
-        const err = E.canAsk(S, pid, sel.target, sel.card);
+      case 'selF': sel.fam = Number(b.dataset.f); sel.card = null; render(); focusAsk(); break;
+      case 'selC': sel.card = b.dataset.card; render(); focusAsk(); break;
+      case 'back1': sel.fam = null; sel.card = null; render(); focusAsk(); break;
+      case 'back2': sel.card = null; render(); focusAsk(); break;
+      case 'askTo': {
+        const err = E.canAsk(S, pid, b.dataset.id, sel.card);
         if (err) { toast(esc(err), 'info'); return; }
-        act({ t: 'ask', target: sel.target, card: sel.card });
-        sel = { target: sel.target, fam: sel.fam, card: null };
+        act({ t: 'ask', target: b.dataset.id, card: sel.card });
+        sel = { target: null, fam: null, card: null };
         render();
         break;
       }

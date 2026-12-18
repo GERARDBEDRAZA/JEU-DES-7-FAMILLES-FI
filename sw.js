@@ -1,6 +1,6 @@
 /* Service worker : le jeu reste disponible hors ligne une fois chargé.
    Le salon en ligne, lui, a besoin du réseau. Changer VERSION à chaque mise à jour. */
-const VERSION = 'jeu7f-v1';
+const VERSION = 'jeu7f-v2';
 const CORE = ['./', 'index.html', 'app.js', 'engine.js', 'cards.js', 'config.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'img/cover.webp', 'lib/supabase.js', 'lib/qrcode.js'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(CORE)).then(() => self.skipWaiting()));
