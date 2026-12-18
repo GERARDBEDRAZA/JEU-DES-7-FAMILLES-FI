@@ -28,6 +28,48 @@
   const famStyle = f => { const F = FAM[f]; return `--fc:${F.c};--fl:${F.cl};--fd:${F.cd}`; };
   const vibrate = p => { try { navigator.vibrate && navigator.vibrate(p); } catch (e) { /* rien */ } };
 
+  /* ───────── rumble : vibration (Android) + secousse d'écran (tous téléphones) ───────── */
+  let rumbleOn = gget('7f-vib') !== '0';
+  const RUMBLE = {
+    tap:   { v: [12], shake: null },
+    tick:  { v: [25], shake: null },
+    light: { v: [35], shake: 's' },
+    turn:  { v: [50, 40, 50], shake: 's' },
+    duel:  { v: [90, 50, 160], shake: 'm' },
+    hit:   { v: [220], shake: 'l' },
+    win:   { v: [30, 40, 30, 40, 110], shake: 's' },
+    steal: { v: [60, 30, 60, 30, 260], shake: 'l' },
+    quake: { v: [70, 30, 70, 30, 70, 30, 320], shake: 'xl' }
+  };
+  let shakeTimer = null;
+  function rumble(kind) {
+    if (!rumbleOn) return;
+    const r = RUMBLE[kind]; if (!r) return;
+    vibrate(r.v);
+    if (r.shake && !(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches)) {
+      const el = document.body;
+      el.classList.remove('rumble-s', 'rumble-m', 'rumble-l', 'rumble-xl');
+      void el.offsetWidth;
+      el.classList.add('rumble-' + r.shake);
+      clearTimeout(shakeTimer);
+      shakeTimer = setTimeout(() => el.classList.remove('rumble-' + r.shake), r.shake === 'xl' ? 900 : 550);
+    }
+  }
+  /* iPhone (iOS 18+) : pas d'API de vibration, mais basculer un interrupteur système
+     produit un retour haptique. Ne fonctionne que pendant un appui de l'utilisateur. */
+  const hapticSwitch = (() => {
+    try {
+      const lab = document.createElement('label');
+      lab.setAttribute('aria-hidden', 'true');
+      lab.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none';
+      const inp = document.createElement('input');
+      inp.type = 'checkbox'; inp.setAttribute('switch', ''); inp.tabIndex = -1;
+      lab.appendChild(inp); document.body.appendChild(lab);
+      return lab;
+    } catch (e) { return null; }
+  })();
+  function tapHaptic() { if (rumbleOn && hapticSwitch && !navigator.vibrate) { try { hapticSwitch.click(); } catch (e) { /* rien */ } } }
+
   /* ───────── état local ───────── */
   let pid = load('7f-pid', null);
   if (!pid) { pid = rid(10); save('7f-pid', pid); }
@@ -35,6 +77,7 @@
   if (!me.name) me.name = gget('7f-name') || '';
   let S = null, ONLINE = {}, HOST = null, net = null, netMode = null, outbox = null;
   let seenEv = -1, seenGid = null, wasIn = false, joinedAt = 0, lastStateAt = 0;
+  let lastSig = null;
   let clockOffset = 0;                         // Date.now() - horloge de l'hôte
   let beatTimer = null, tickTimer = null, wakeLock = null;
   let duel = null;                             // { key, openedAt, answered }
@@ -162,16 +205,69 @@
     if (!inGame && !HOST) { leave(wasIn ? 'L’hôte t’a retiré de la partie.' : 'Cette partie a déjà commencé sans toi.'); return; }
     const fresh = s.events.filter(e => e.seq > seenEv);
     if (fresh.length) seenEv = fresh[fresh.length - 1].seq;
+    const sig = s.gid + ':' + s.seq + ':' + JSON.stringify(ONLINE);
+    if (sig === lastSig && !fresh.length) return;   // simple battement de cœur : rien à redessiner
+    lastSig = sig;
+    trackChanges(s, newGame);
     render();
+    FX.newCards.clear(); FX.bump.clear(); FX.deal = false; FX.lost = false;
     syncDuel();
     fresh.forEach(showEvent);
     keepAwake(s.phase === 'play');
   }
 
+  /* ───────── effets visuels ───────── */
+  const FX = { newCards: new Set(), bump: new Set(), deal: false, lost: false, hand: null, scores: null, gid: null };
+  function trackChanges(s, newGame) {
+    if (s.phase !== 'play') { FX.hand = null; FX.scores = null; return; }
+    const hand = (s.hands[pid] || []).slice();
+    if (newGame || FX.gid !== s.gid || !FX.hand) { FX.deal = true; }
+    else {
+      hand.forEach(c => { if (!FX.hand.includes(c)) FX.newCards.add(c); });
+      const posedF = s.posed[pid] || [];
+      FX.lost = FX.hand.some(c => !hand.includes(c) && !posedF.includes(E.famOf(c)));
+      s.players.forEach(p => { if (FX.scores && (s.scores[p.id] || 0) > (FX.scores[p.id] || 0)) FX.bump.add(p.id); });
+    }
+    FX.gid = s.gid; FX.hand = hand; FX.scores = Object.assign({}, s.scores);
+  }
+
+  /* Confettis : petit canvas temporaire, aux couleurs d'une famille ou de toutes. */
+  function confetti(colors, opts) {
+    if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    opts = opts || {};
+    const cv = document.createElement('canvas');
+    cv.className = 'confetti';
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const W = innerWidth, H = innerHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    document.body.appendChild(cv);
+    const g = cv.getContext('2d'); g.scale(dpr, dpr);
+    const n = opts.n || 90, rain = !!opts.rain;
+    const parts = Array.from({ length: n }, () => {
+      const a = -Math.PI / 2 + (Math.random() - .5) * 1.9, v = 7 + Math.random() * 9;
+      return rain
+        ? { x: Math.random() * W, y: -20 - Math.random() * H * .6, vx: (Math.random() - .5) * 2, vy: 2 + Math.random() * 3, r: Math.random() * 6.28, vr: (Math.random() - .5) * .3, w: 7 + Math.random() * 6, h: 4 + Math.random() * 4, c: colors[Math.floor(Math.random() * colors.length)] }
+        : { x: W / 2, y: H * .55, vx: Math.cos(a) * v, vy: Math.sin(a) * v, r: Math.random() * 6.28, vr: (Math.random() - .5) * .4, w: 7 + Math.random() * 6, h: 4 + Math.random() * 4, c: colors[Math.floor(Math.random() * colors.length)] };
+    });
+    const t0 = performance.now(), dur = opts.dur || 1800;
+    (function frame(t) {
+      const k = (t - t0) / dur;
+      g.clearRect(0, 0, W, H);
+      parts.forEach(p => {
+        p.vy += rain ? .05 : .32; p.vx *= .99; p.x += p.vx; p.y += p.vy; p.r += p.vr;
+        g.save(); g.globalAlpha = Math.max(0, 1 - Math.max(0, k - .7) / .3);
+        g.translate(p.x, p.y); g.rotate(p.r); g.fillStyle = p.c; g.fillRect(-p.w / 2, -p.h / 2, p.w, p.h * Math.abs(Math.cos(p.r * 2)) + 1);
+        g.restore();
+      });
+      if (k < 1) requestAnimationFrame(frame); else cv.remove();
+    })(t0);
+  }
+  const ALLC = FAM.map(F => F.c);
+
   /* ───────── salon ───────── */
   async function enterRoom(room, asHost) {
     me.room = room; me.host = !!asHost; save('7f-me', me);
-    wasIn = false; S = null; seenEv = -1; seenGid = null; joinedAt = Date.now(); clockOffset = 0;
+    wasIn = false; S = null; seenEv = -1; seenGid = null; lastSig = null; joinedAt = Date.now(); clockOffset = 0;
     history.replaceState(null, '', location.pathname + '?room=' + room);
     renderWaiting('Connexion au salon ' + room + '…');
     try { net = await connect(room, onMessage); }
@@ -243,9 +339,12 @@
     </article>`;
   }
 
+  let dealIdx = 0;
   function miniCard(id) {
     const c = CARD[id];
-    return `<button class="mini" style="${famStyle(c.f)}" data-act="view" data-card="${c.id}">
+    const cls = FX.newCards.has(id) ? 'new' : FX.deal ? 'deal' : '';
+    const st = FX.deal ? `;animation-delay:${(dealIdx++) * 70}ms` : '';
+    return `<button class="mini ${cls}" style="${famStyle(c.f)}${st}" data-act="view" data-card="${c.id}">
       <img src="img/${c.id}.webp" alt="" loading="lazy"><span class="mini-n">${c.n}</span><span class="mini-name">${esc(c.nom)}</span></button>`;
   }
 
@@ -299,42 +398,50 @@
       case 'start':
         flash('C’est parti !', 'En jeu : ' + e.fams.map(f => esc(famName(f))).join(' · '), 'go', 2000); sfx('win'); break;
       case 'turn':
-        if (e.actor === pid) { flash('À toi !', '', 'me', 900); sfx('turn'); vibrate([60, 40, 60]); }
+        if (e.actor === pid) { flash('À toi !', '', 'me', 900); sfx('turn'); rumble('turn'); }
         break;
       case 'duel':
         sfx('duel');
-        if (e.target === pid) vibrate([120, 60, 120]);
+        if (e.target === pid || e.actor === pid) rumble('duel');
         if (!involved) toast(`⚔️ <b>Duel !</b> ${esc(nameOf(e.actor))} réclame ${cn} à ${esc(nameOf(e.target))}`, 'info', 2600);
         break;
       case 'draw':
-        if (e.actor === pid) { flash('Pioche !', `${esc(nameOf(e.target))} n’a pas ${cn}`, 'draw', 1300); sfx('draw'); }
+        if (e.actor === pid) { flash('Pioche !', `${esc(nameOf(e.target))} n’a pas ${cn}`, 'draw', 1300); sfx('draw'); rumble('light'); }
         else toast(`🂠 ${nmObj(e.target) === 'toi' ? 'Tu n’avais pas' : esc(nameOf(e.target)) + ' n’a pas'} ${cn} : ${esc(nameOf(e.actor))} pioche.`, 'info', 2200);
         break;
       case 'goodDraw':
-        flash('🍀 Bonne pioche !', `${nm(e.actor)} ${verb(e.actor, 'tires', 'tire')} ${cn} et ${verb(e.actor, 'rejoues', 'rejoue')}`, 'good', 1500); sfx('win'); break;
+        flash('🍀 Bonne pioche !', `${nm(e.actor)} ${verb(e.actor, 'tires', 'tire')} ${cn} et ${verb(e.actor, 'rejoues', 'rejoue')}`, 'good', 1500); sfx('win'); if (e.actor === pid) rumble('win'); break;
       case 'duelWon':
         flash(`⚡ ${nm(e.actor)} ${verb(e.actor, 'dégaines', 'dégaine')} !`, `${cn} ${e.actor === pid ? 'est à toi' : 'passe chez ' + esc(nameOf(e.actor))} · +${e.pts}${e.combo ? ' 🔥 COMBO' : ''}`, e.actor === pid ? 'good' : e.target === pid ? 'bad' : 'neutral', 1600);
         sfx(e.actor === pid ? 'win' : e.target === pid ? 'lose' : 'draw');
+        if (e.actor === pid) { confetti([FAM[CARD[e.card].f].c, '#ffe27a', '#ffffff'], { n: e.combo ? 90 : 50 }); rumble('win'); }
+        else if (e.target === pid) rumble('hit');
         break;
       case 'duelDef': {
         const keep = e.target === pid ? `Tu gardes ${cn}` : `${esc(nameOf(e.target))} garde ${cn}`;
-        const sn = e.stolen ? esc(CARD[e.stolen].nom) : '';
+        const sn = e.stolen ? `${esc(CARD[e.stolen].nom)} (${esc(famName(CARD[e.stolen].f))})` : '';
         const steal = !e.stolen ? '' : e.actor === pid ? ` et te vole ${sn}` : e.target === pid ? ` et tu voles ${sn} à ${esc(nameOf(e.actor))}` : ` et vole ${sn} à ${esc(nameOf(e.actor))}`;
         flash(`🛡 ${nm(e.target)} ${verb(e.target, 'défends', 'défend')} !`, `${keep}${steal} · +${e.pts}${e.combo ? ' 🔥' : ''}`, e.target === pid ? 'good' : e.actor === pid ? 'bad' : 'neutral', 1900);
         sfx(e.target === pid ? 'win' : e.actor === pid ? 'lose' : 'draw');
+        if (e.target === pid) { confetti(['#7cc4ff', '#ffffff', FAM[CARD[e.card].f].c], { n: 50 }); rumble('win'); }
+        else if (e.actor === pid) rumble(e.stolen ? 'steal' : 'hit');
         break;
       }
       case 'duelNone':
         flash('😶 Personne !', `${cn} reste chez ${nmObj(e.target)}`, 'neutral', 1400); sfx('lose'); break;
       case 'posed':
         flash('🏆 FAMILLE !', `${nm(e.actor)} ${verb(e.actor, 'poses', 'pose')} la ${esc(famLabel(e.fam))} · +${e.pts}`, e.actor === pid ? 'family' : 'neutral', 2000);
-        sfx('family'); if (e.actor === pid) vibrate([100, 50, 100, 50, 250]);
+        sfx('family'); rumble(e.actor === pid ? 'quake' : 'light');
+        confetti([FAM[e.fam].c, FAM[e.fam].cl, '#ffffff', '#16121f'], { n: e.actor === pid ? 140 : 70 });
         break;
       case 'timeout': toast(`⏱ Temps écoulé : ${e.actor === pid ? 'ton tour passe' : 'tour de ' + esc(nameOf(e.actor)) + ' passé'}.`, e.actor === pid ? 'me' : 'info'); break;
       case 'refill': if (e.actor === pid) toast('Main vide : tu pioches une carte.', 'info'); break;
       case 'nodeck': toast('La pioche est vide : le tour passe.', 'info'); break;
       case 'skip': toast(`⏭ L’hôte a passé le tour de ${esc(nameOf(e.actor))}.`, 'info'); break;
-      case 'end': sfx('family'); break;
+      case 'end':
+        sfx('family'); rumble((e.winners || []).includes(pid) ? 'quake' : 'light');
+        confetti(ALLC.concat(['#ffffff']), { rain: true, n: (e.winners || []).includes(pid) ? 220 : 90, dur: 3500 });
+        break;
     }
   }
 
@@ -392,6 +499,7 @@
     const other = p.asker === pid ? p.target : p.asker;
     const os = p.status[other], ms = p.status[pid];
     let t = '';
+    if (ms === 'ko' && !duel.shook) { duel.shook = true; const box = document.getElementById('duel'); if (box) box.classList.add('shake'); rumble('hit'); }
     if (ms === 'ko') t = '❌ Mauvais argument… ' + (os ? '' : 'en attente de ' + esc(nameOf(other)) + '.');
     else if (ms === 'ok') t = '✅ Bonne réponse envoyée ! Verdict…';
     if (os === 'ko') t += ` <span class="o">${esc(nameOf(other))} s’est trompé·e !</span>`;
@@ -460,7 +568,7 @@
       const on = ONLINE[p.id] !== false, st = (S.streak || {})[p.id] || 0;
       return `<div class="pl ${S.turn === p.id ? 'turn' : ''} ${on ? '' : 'off'} ${p.id === pid ? 'me' : ''}">
         <span class="pl-name">${esc(p.name)}${p.id === S.hostId ? ' 👑' : ''}${st >= 2 ? ' 🔥' : ''}</span>
-        <span class="pl-score">${S.scores[p.id] || 0}<small> pts</small></span>
+        <span class="pl-score ${FX.bump.has(p.id) ? 'bump' : ''}">${S.scores[p.id] || 0}<small> pts</small></span>
         <span class="pl-stats">🂠 ${(S.hands[p.id] || []).length} · ${(S.posed[p.id] || []).map(f => `<i class="d" style="${famStyle(f)}"></i>`).join('') || '—'}</span></div>`;
     }).join('')}</div>`;
   }
@@ -510,6 +618,7 @@
   }
 
   function handView() {
+    dealIdx = 0;
     const hand = (S.hands[pid] || []).slice().sort();
     if (!hand.length) return `<p class="small">Ta main est vide.</p>`;
     const by = {};
@@ -530,7 +639,7 @@
       ${actionPanel()}
       ${lastArgument()}
       <h2 class="sec">Ma main <small>touche une carte pour lire ses arguments</small></h2>
-      ${handView()}
+      <div class="hand ${FX.lost ? 'lost' : ''}">${handView()}</div>
     </section>`;
     if (S.turn === pid && !S.pending) window.scrollTo(0, 0); else window.scrollTo(0, scrollY);
     tickBars();
@@ -577,7 +686,7 @@
         : (!S.pending && S.turn === pid ? S.turnDeadline : null);
       if (d) {
         const sec = Math.ceil((d - now) / 1000);
-        if (sec <= 3 && sec > 0 && sec !== lastTickSec) { lastTickSec = sec; sfx('tick'); }
+        if (sec <= 3 && sec > 0 && sec !== lastTickSec) { lastTickSec = sec; sfx('tick'); rumble('tick'); }
       }
     }
   }
@@ -634,6 +743,7 @@
     const b = ev.target.closest('[data-act]');
     if (!b) { if (ev.target === $overlay && !document.getElementById('duel')) closeModal(); return; }
     const a = b.dataset.act;
+    if (a === 'pick' || a === 'askTo' || a === 'answer') { tapHaptic(); if (navigator.vibrate) rumble('tap'); }
     const nameInput = document.getElementById('name');
     const readName = () => {
       const n = (nameInput ? nameInput.value : me.name).trim().slice(0, 20);
@@ -687,11 +797,12 @@
         b.textContent = muted ? '🔇' : '🔊';
         if (!muted) sfx('click');
         break;
-      case 'view': openModal(cardFull(CARD[b.dataset.card], b.dataset.good), 'full'); break;
+      case 'view': openModal(cardFull(CARD[b.dataset.card], b.dataset.good), 'full flipin'); break;
       case 'cards': openLibrary(); break;
       case 'libF': $overlay.dataset.libf = b.dataset.f; document.querySelectorAll('#libf .chip').forEach(x => x.classList.toggle('on', x === b)); libRefresh(); break;
       case 'menu':
         openModal(`<div class="menu"><h2>Partie ${esc(S.room)}</h2>
+          <button class="btn" data-act="vib">📳 Vibrations et secousses : ${rumbleOn ? 'oui' : 'non'}</button>
           <button class="btn" data-act="showqr">Afficher le QR code</button>
           <button class="btn" data-act="cards">📚 Consulter les cartes</button>
           <button class="btn ghost" data-act="quit">Quitter la partie</button></div>`, 'sheet');
@@ -703,6 +814,11 @@
         openModal(`<div class="center"><div class="code">${esc(S.room)}</div><div class="qr">${svg}</div><p class="small">Un joueur déconnecté revient en scannant ce code.</p></div>`, 'sheet');
         break;
       }
+      case 'vib':
+        rumbleOn = !rumbleOn; gset('7f-vib', rumbleOn ? '1' : '0');
+        b.textContent = '📳 Vibrations et secousses : ' + (rumbleOn ? 'oui' : 'non');
+        if (rumbleOn) { tapHaptic(); rumble('light'); }
+        break;
       case 'close': closeModal(); break;
     }
   });
