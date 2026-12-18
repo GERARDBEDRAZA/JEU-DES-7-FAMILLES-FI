@@ -10,6 +10,6 @@
    doivent alors être des onglets du même navigateur.
    ───────────────────────────────────────────────────────────── */
 window.CONFIG = {
-  SUPABASE_URL: '',
-  SUPABASE_ANON_KEY: ''
+  SUPABASE_URL: 'https://wpccxzbqoebwnsstasjw.supabase.co',
+  SUPABASE_ANON_KEY: 'sb_publishable_ec9_mMEIJJ5CzmQvbltmTA_4IcJgrx9'
 };
