@@ -58,7 +58,8 @@
   function addPlayer(s, id, name) {
     const p = player(s, id);
     if (p) { if (name && p.name !== name) { p.name = name; bump(s); } return { ok: true }; }
-    if (s.phase !== 'lobby') return { ok: false, err: 'La partie a déjà commencé.' };
+    // on peut encore rejoindre pendant l'échauffement (même questions, même chrono)
+    if (s.phase !== 'lobby' && s.phase !== 'warmup') return { ok: false, err: 'La partie a déjà commencé.' };
     if (s.players.length >= MAX_PLAYERS) return { ok: false, err: 'La partie est complète (6 joueurs).' };
     s.players.push({ id, name }); bump(s);
     return { ok: true };

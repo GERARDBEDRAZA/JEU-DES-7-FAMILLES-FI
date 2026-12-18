@@ -2,6 +2,7 @@
 (function () {
   'use strict';
 
+  const APP_VERSION = 11;   // à augmenter à chaque mise à jour (comme VERSION dans sw.js)
   const E = window.Engine;
   const KIT = window.KIT;
   const CARD = Object.fromEntries(KIT.cartes.map(c => [c.id, c]));
@@ -196,6 +197,7 @@
     if (m.t === 'fx') { receiveThrow(m); return; }
     if (HOST) { hostHandle(m); return; }
     if (m.t === 'state' && m.s && m.s.room === me.room) {
+      if (typeof m.app === 'number' && m.app !== APP_VERSION) versionMismatch(m.app);
       if (typeof m.now === 'number') clockOffset = Date.now() - m.now;
       applyState(m.s, m.online || {});
     } else if (m.t === 'refuse' && m.to === pid) leave(String(m.err || 'Impossible de rejoindre.'));
@@ -233,7 +235,7 @@
   function hostCommit() {
     save('7f-host-' + HOST.s.room, { s: HOST.s, secret: HOST.secret });
     const online = hostOnline();
-    if (net) net.send({ t: 'state', s: HOST.s, online, now: Date.now() });
+    if (net) net.send({ t: 'state', s: HOST.s, online, now: Date.now(), app: APP_VERSION });
     applyState(HOST.s, online);
   }
 
@@ -319,6 +321,22 @@
     })(t0);
   }
   const ALLC = FAM.map(F => F.c);
+
+  /* Deux téléphones avec deux versions différentes du jeu ne se comprennent pas :
+     on le signale et on propose de recharger. */
+  let mismatchShown = false;
+  function versionMismatch(hostVer) {
+    if (mismatchShown) return;
+    mismatchShown = true;
+    const mine = APP_VERSION;
+    const msg = hostVer > mine
+      ? 'Ton téléphone a une ancienne version du jeu. Touche « Mettre à jour » : tu reviendras dans la même partie.'
+      : 'Le téléphone de l’hôte a une ancienne version du jeu : il doit fermer et rouvrir la page (sans quitter la partie).';
+    const el = document.createElement('div');
+    el.className = 'updbar';
+    el.innerHTML = `<span>⚠️ ${msg}</span>${hostVer > mine ? '<button class="btn primary small-btn" data-act="reload">Mettre à jour</button>' : ''}`;
+    document.body.appendChild(el);
+  }
 
   /* ───────── salon ───────── */
   async function enterRoom(room, asHost) {
@@ -631,7 +649,7 @@
         <button class="btn" data-act="create">Créer une autre partie</button>` :
         `<button class="btn primary big" data-act="create">Créer une partie</button>
         <div class="join-row"><input id="code" maxlength="4" placeholder="CODE" autocapitalize="characters" autocomplete="off"><button class="btn" data-act="join">Rejoindre</button></div>`}
-      <button class="btn" data-act="solo">🎯 Réviser seul (quiz de 10 questions)</button>
+      <div class="join-row"><button class="btn" data-act="solo">🎯 Réviser seul (quiz)</button><button class="btn" data-act="shareQuiz" aria-label="Partager le lien du quiz">📤</button></div>
       <button class="btn ghost" data-act="cards">📚 Consulter les 42 cartes</button>
       <details class="rules"><summary>Règles express</summary>
         <ol>
@@ -769,7 +787,9 @@
       const g = SOLO.good, n = SOLO.qs.length;
       openModal(`<div class="center solo-end"><div class="duel-tag">🎯 RÉVISION</div><h2>${g}/${n}</h2>
         <p>${g >= 9 ? 'Tribun·e confirmé·e ! 🎤' : g >= 6 ? 'Bon niveau de meeting 👏' : 'Encore un tour de révision ? 📚'}</p>
-        <button class="btn primary big" data-act="solo">Rejouer</button><button class="btn ghost" data-act="close">Fermer</button></div>`, 'full');
+        <button class="btn primary big" data-act="solo">Rejouer</button>
+        <button class="btn" data-act="shareQuiz">📤 Partager le quiz</button>
+        <button class="btn ghost" data-act="close">Fermer</button></div>`, 'full');
       if (g >= 6) confetti(ALLC, { n: 90 });
       return;
     }
@@ -992,7 +1012,8 @@
     if (S.phase === 'lobby') renderLobby();
     else if (S.phase === 'warmup') renderWarmup();
     else if (S.phase === 'play') renderGame();
-    else { if (document.getElementById('duel')) closeModal(); renderEnd(); }
+    else if (S.phase === 'end') { if (document.getElementById('duel')) closeModal(); renderEnd(); }
+    else renderWaiting('Ton téléphone a une version du jeu plus ancienne que celle de l’hôte. Ferme et rouvre la page pour continuer.', false);
   }
 
   /* barres de temps (mises à jour sans tout redessiner) */
@@ -1104,6 +1125,17 @@
       case 'warmup': if (HOST) { closeModal(); const r = E.startWarmup(HOST.s, window.Quiz.make(KIT, 5), Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
       case 'qans': warmupAnswer(b); break;
       case 'solo': openSolo(); break;
+      case 'reload': {
+        try { const regs = await navigator.serviceWorker.getRegistrations(); await Promise.all(regs.map(r => r.update())); } catch (e) { /* rien */ }
+        location.reload();
+        break;
+      }
+      case 'shareQuiz': {
+        const url = location.origin + location.pathname + '?quiz';
+        if (navigator.share) { try { await navigator.share({ title: 'Quiz de révision — 7 familles', text: 'Teste tes arguments en 10 questions', url }); } catch (e) { /* annulé */ } }
+        else if (navigator.clipboard) { await navigator.clipboard.writeText(url); toast('Lien du quiz copié.', 'info'); }
+        break;
+      }
       case 'sans': soloAnswer(b); break;
       case 'snext': SOLO.i++; SOLO.lock = false; soloRender(); break;
       case 'say': tribun(b.dataset.t, { crowd: true }); break;
@@ -1167,7 +1199,10 @@
         b.textContent = '📳 Vibrations et secousses : ' + (rumbleOn ? 'oui' : 'non');
         if (rumbleOn) { tapHaptic(); rumble('light'); }
         break;
-      case 'close': closeModal(); break;
+      case 'close':
+        closeModal();
+        if (!me.room && (params.has('quiz') || location.hash === '#quiz')) history.replaceState(null, '', location.pathname);
+        break;
     }
   });
 
@@ -1178,7 +1213,9 @@
 
   /* ───────── démarrage ───────── */
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { /* rien */ });
-  if (me.room && (!urlRoom || urlRoom === me.room)) enterRoom(me.room, me.host);
+  const wantQuiz = params.has('quiz') || location.hash === '#quiz';
+  if (wantQuiz) { renderHome(); openSolo(); }
+  else if (me.room && (!urlRoom || urlRoom === me.room)) enterRoom(me.room, me.host);
   else { if (me.room) { me.room = null; me.host = false; save('7f-me', me); } renderHome(); }
 
   window.__jeu7f = { get state() { return S; }, get pid() { return pid; } }; // aide au test
