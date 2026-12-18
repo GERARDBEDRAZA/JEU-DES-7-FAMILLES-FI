@@ -77,7 +77,7 @@
   if (!me.name) me.name = gget('7f-name') || '';
   let S = null, ONLINE = {}, HOST = null, net = null, netMode = null, outbox = null;
   let seenEv = -1, seenGid = null, wasIn = false, joinedAt = 0, lastStateAt = 0;
-  let lastSig = null;
+  let lastSig = null, beats = 0;
   let clockOffset = 0;                         // Date.now() - horloge de l'hôte
   let beatTimer = null, tickTimer = null, wakeLock = null;
   let duel = null;                             // { key, openedAt, answered }
@@ -143,8 +143,10 @@
     return { send: m => bc.postMessage(m), close: () => bc.close() };
   }
 
+  let probing = false, collided = false;
   function onMessage(m) {
     if (!m || typeof m !== 'object') return;
+    if (probing) { if (m.t === 'state') collided = true; return; }
     if (HOST) { hostHandle(m); return; }
     if (m.t === 'state' && m.s && m.s.room === me.room) {
       if (typeof m.now === 'number') clockOffset = Date.now() - m.now;
@@ -166,6 +168,7 @@
       case 'ask': E.ask(s, HOST.secret, KIT, m.pid, String(m.target), String(m.card), Math.random, now); break;
       case 'answer': E.answer(s, HOST.secret, m.pid, m.choice, m.ms, now); break;
       case 'ping': return;
+      case 'probe': net.send({ t: 'state', s: HOST.s, online: hostOnline(), now: Date.now() }); return;
       default: return;
     }
     hostCommit();
@@ -274,6 +277,14 @@
     catch (e) { renderWaiting('Connexion impossible (' + e.message + '). Vérifiez le réseau puis réessayez.', true); return; }
     if (asHost) {
       const saved = load('7f-host-' + room, null);
+      if (!saved) {
+        // ce code est-il déjà pris par une autre partie en cours ? (une chance sur des centaines de milliers)
+        probing = true; collided = false;
+        net.send({ t: 'probe', pid });
+        await new Promise(r => setTimeout(r, 1500));
+        probing = false;
+        if (collided) { try { net.close(); } catch (e) { /* rien */ } net = null; enterRoom(roomCode(), true); return; }
+      }
       HOST = (saved && saved.s && saved.s.v === 2 && saved.s.hostId === pid) ? { s: saved.s, secret: saved.secret || {}, seen: {} }
         : { s: E.newGame(room, { id: pid, name: me.name }), secret: {}, seen: {} };
       hostCommit();
@@ -286,7 +297,8 @@
 
   function heartbeat() {
     if (!net) return;
-    if (HOST) { HOST.beat = (HOST.beat || 0) + 1; if (HOST.beat % 2 === 0) net.send({ t: 'state', s: HOST.s, online: hostOnline(), now: Date.now() }); return; }
+    beats++;
+    if (HOST) { if (beats % 4 === 0) net.send({ t: 'state', s: HOST.s, online: hostOnline(), now: Date.now() }); return; }
     if (!S) {
       net.send({ t: 'hello', pid, name: me.name });
       const late = Date.now() - joinedAt > 9000;
@@ -294,8 +306,8 @@
       return;
     }
     if (outbox && outbox.tries < 6) { outbox.tries++; net.send(outbox.m); }
-    net.send({ t: 'ping', pid });
-    if (Date.now() - lastStateAt > 15000) net.send({ t: 'hello', pid, name: me.name });
+    if (beats % 3 === 0) net.send({ t: 'ping', pid });
+    if (Date.now() - lastStateAt > 30000) net.send({ t: 'hello', pid, name: me.name });
   }
 
   function leave(msg) {
