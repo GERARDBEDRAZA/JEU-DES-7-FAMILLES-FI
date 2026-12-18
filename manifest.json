@@ -1,0 +1,16 @@
+{
+  "name": "Le jeu des 7 familles",
+  "short_name": "7 familles",
+  "description": "Le jeu des 7 familles connecté : chacun joue sur son téléphone.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#fff7e8",
+  "theme_color": "#1b1530",
+  "lang": "fr",
+  "icons": [
+    {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+    {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+  ]
+}
