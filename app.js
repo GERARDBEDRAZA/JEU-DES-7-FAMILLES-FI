@@ -117,8 +117,54 @@
     draw: () => tone([[880, .05], [740, .05], [620, .1]], 'sine', .12),
     family: () => tone([[523, .1], [659, .1], [784, .1], [1047, .1], [784, .1], [1047, .35]], 'triangle', .22),
     tick: () => tone([[1200, .03]], 'square', .04),
-    click: () => tone([[500, .03]], 'sine', .06)
+    click: () => tone([[500, .03]], 'sine', .06),
+    trombone: () => tone([[392, .32], [370, .32], [349, .32], [311, .9]], 'sawtooth', .07),
+    splat: () => noise(.18, 600, 'lowpass', .5),
+    clap: () => { for (let i = 0; i < 6; i++) setTimeout(() => noise(.06, 2500, 'highpass', .35), i * 110 + Math.random() * 40); },
+    crowd: () => { noise(2.6, 900, 'bandpass', .22, true); for (let i = 0; i < 14; i++) setTimeout(() => noise(.05, 2800, 'highpass', .18), 300 + i * 140 + Math.random() * 60); },
+    elect: () => tone([[196, .12], [196, .12], [262, .18], [330, .18], [392, .45]], 'square', .09)
   };
+  function noise(dur, freq, ftype, gain, swell) {
+    const a = audio(); if (!a) return;
+    const len = Math.floor(a.sampleRate * dur), buf = a.createBuffer(1, len, a.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const src = a.createBufferSource(); src.buffer = buf;
+    const f = a.createBiquadFilter(); f.type = ftype; f.frequency.value = freq;
+    const g = a.createGain(), t = a.currentTime;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(gain, t + (swell ? dur * .3 : .01));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f).connect(g).connect(a.destination); src.start(t); src.stop(t + dur + .05);
+  }
+
+  /* ───────── voix du tribun (synthèse vocale du téléphone, ton de meeting) ───────── */
+  let voiceOn = gget('7f-voice') !== '0';
+  function frVoice() {
+    if (!('speechSynthesis' in window)) return null;
+    const vs = speechSynthesis.getVoices().filter(v => /^fr/i.test(v.lang));
+    return vs.find(v => /thomas|daniel|henri|paul|nicolas|male|homme/i.test(v.name)) || vs.find(v => /fr-FR/i.test(v.lang)) || vs[0] || null;
+  }
+  if ('speechSynthesis' in window) { try { speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices(); } catch (e) { /* rien */ } }
+  function tribun(text, opts) {
+    if (!voiceOn || !text || !('speechSynthesis' in window)) return;
+    opts = opts || {};
+    try {
+      speechSynthesis.cancel();
+      const v = frVoice();
+      const parts = (text.match(/[^.!?:;]+[.!?:;…]*/g) || [text]).map(t => t.trim()).filter(Boolean);
+      parts.forEach((t, i) => {
+        const u = new SpeechSynthesisUtterance(t);
+        if (v) u.voice = v;
+        u.lang = 'fr-FR';
+        const last = i === parts.length - 1;
+        u.rate = last ? 0.82 : 0.9;      // débit posé, qui ralentit sur la chute
+        u.pitch = last ? 1.0 : 0.82;     // voix grave, qui remonte pour finir
+        u.volume = 1;
+        if (last && opts.crowd !== false) u.onend = () => sfx('crowd');
+        speechSynthesis.speak(u);
+      });
+    } catch (e) { /* synthèse indisponible */ }
+  }
   const sfx = k => { try { SFX[k](); } catch (e) { /* rien */ } };
 
   /* ───────── réseau ───────── */
@@ -147,6 +193,7 @@
   function onMessage(m) {
     if (!m || typeof m !== 'object') return;
     if (probing) { if (m.t === 'state') collided = true; return; }
+    if (m.t === 'fx') { receiveThrow(m); return; }
     if (HOST) { hostHandle(m); return; }
     if (m.t === 'state' && m.s && m.s.room === me.room) {
       if (typeof m.now === 'number') clockOffset = Date.now() - m.now;
@@ -167,6 +214,9 @@
       }
       case 'ask': E.ask(s, HOST.secret, KIT, m.pid, String(m.target), String(m.card), Math.random, now); break;
       case 'answer': E.answer(s, HOST.secret, m.pid, m.choice, m.ms, now); break;
+      case 'quizDone': E.quizDone(s, KIT, m.pid, m.good, m.ms, Math.random, now); break;
+      case 'ric': E.launchRic(s, m.pid, now); break;
+      case 'vote': E.voteRic(s, m.pid, m.choice, now); break;
       case 'ping': return;
       case 'probe': net.send({ t: 'state', s: HOST.s, online: hostOnline(), now: Date.now() }); return;
       default: return;
@@ -213,14 +263,15 @@
     lastSig = sig;
     trackChanges(s, newGame);
     render();
-    FX.newCards.clear(); FX.bump.clear(); FX.deal = false; FX.lost = false;
+    FX.newCards.clear(); FX.bump.clear(); FX.deal = false; FX.lost = false; FX.wobble = false; FX.crownIn = false;
     syncDuel();
+    syncVote();
     fresh.forEach(showEvent);
     keepAwake(s.phase === 'play');
   }
 
   /* ───────── effets visuels ───────── */
-  const FX = { newCards: new Set(), bump: new Set(), deal: false, lost: false, hand: null, scores: null, gid: null };
+  const FX = { newCards: new Set(), bump: new Set(), deal: false, lost: false, hand: null, scores: null, gid: null, wobble: false, crownIn: false, fav: null };
   function trackChanges(s, newGame) {
     if (s.phase !== 'play') { FX.hand = null; FX.scores = null; return; }
     const hand = (s.hands[pid] || []).slice();
@@ -231,6 +282,8 @@
       FX.lost = FX.hand.some(c => !hand.includes(c) && !posedF.includes(E.famOf(c)));
       s.players.forEach(p => { if (FX.scores && (s.scores[p.id] || 0) > (FX.scores[p.id] || 0)) FX.bump.add(p.id); });
     }
+    if (FX.fav !== s.favori) FX.crownIn = true;
+    FX.fav = s.favori;
     FX.gid = s.gid; FX.hand = hand; FX.scores = Object.assign({}, s.scores);
   }
 
@@ -285,11 +338,11 @@
         probing = false;
         if (collided) { try { net.close(); } catch (e) { /* rien */ } net = null; enterRoom(roomCode(), true); return; }
       }
-      HOST = (saved && saved.s && saved.s.v === 2 && saved.s.hostId === pid) ? { s: saved.s, secret: saved.secret || {}, seen: {} }
+      HOST = (saved && saved.s && saved.s.v === 3 && saved.s.hostId === pid) ? { s: saved.s, secret: saved.secret || {}, seen: {} }
         : { s: E.newGame(room, { id: pid, name: me.name }), secret: {}, seen: {} };
       hostCommit();
       clearInterval(tickTimer);
-      tickTimer = setInterval(() => { if (HOST && E.tick(HOST.s, HOST.secret, Math.random, Date.now())) hostCommit(); }, 250);
+      tickTimer = setInterval(() => { if (HOST && E.tick(HOST.s, HOST.secret, Math.random, Date.now(), KIT)) hostCommit(); }, 250);
     } else net.send({ t: 'hello', pid, name: me.name });
     clearInterval(beatTimer);
     beatTimer = setInterval(heartbeat, 3000);
@@ -348,6 +401,7 @@
       <p class="card-idee">${esc(c.idee)}</p>
       <img class="card-img" src="img/${c.id}.webp" alt="" loading="lazy">
       <ul class="card-args">${c.args.map(a => `<li class="${good === a ? 'good' : ''}">${esc(a)}</li>`).join('')}</ul>
+      <button class="btn small-btn tribun-btn" data-act="say" data-t="${esc(c.args.join(' '))}">🎤 Écouter en mode tribun</button>
     </article>`;
   }
 
@@ -423,11 +477,42 @@
         break;
       case 'goodDraw':
         flash('🍀 Bonne pioche !', `${nm(e.actor)} ${verb(e.actor, 'tires', 'tire')} ${cn} et ${verb(e.actor, 'rejoues', 'rejoue')}`, 'good', 1500); sfx('win'); if (e.actor === pid) rumble('win'); break;
+      case 'crown':
+        flash(`<i class="sash" role="img" aria-label="écharpe tricolore"></i> ${nm(e.to)} ${verb(e.to, 'reçois', 'reçoit')} l’écharpe !`, (e.reason === 'quiz' ? 'Vainqueur de l’échauffement' : 'Tenant·e du titre') + ` · +${e.bonus} pts · à abattre !`, e.to === pid ? 'family' : 'neutral', 2200);
+        sfx('elect'); if (e.to === pid) rumble('win');
+        break;
+      case 'alternance':
+        urne();
+        flash('🗳 ALTERNANCE !', e.from ? `${nm(e.to)} ${verb(e.to, 'passes', 'passe')} devant ${nmObj(e.from)} dans les intentions de vote et ${verb(e.to, 'reçois', 'reçoit')} l’écharpe` : `${nm(e.to)} ${verb(e.to, 'prends', 'prend')} la tête des intentions de vote et ${verb(e.to, 'reçois', 'reçoit')} l’écharpe`, e.to === pid ? 'family' : e.from === pid ? 'bad' : 'go', 2200);
+        if (e.to === pid) { sfx('elect'); rumble('quake'); confetti(['#ffd400', '#ffe27a', '#ffffff'], { n: 120 }); }
+        else if (e.from === pid) { sfx('trombone'); rumble('hit'); }
+        else sfx('crowd');
+        break;
+      case 'ric':
+        flash('🗳 RÉFÉRENDUM !', `${nm(e.actor)} ${verb(e.actor, 'lances', 'lance')} un RIC révocatoire contre ${nmObj(e.target)} <i class="sash" role="img" aria-label="écharpe tricolore"></i>`, e.target === pid ? 'bad' : 'go', 1800);
+        sfx('duel'); rumble(e.target === pid ? 'hit' : 'duel');
+        break;
+      case 'revoked':
+        flash('🚫 RÉVOQUÉ !', `${nm(e.target)} ${verb(e.target, 'es', 'est')} suspendu·e ${e.n} tour${e.n > 1 ? 's' : ''} · ${e.yes}/${e.total} pour`, e.target === pid ? 'bad' : 'good', 2200);
+        if (e.target === pid) { sfx('trombone'); rumble('steal'); }
+        else { sfx('crowd'); rumble('win'); confetti(['#e5397a', '#ffffff', '#16121f'], { n: 80 }); }
+        break;
+      case 'ricFail':
+        flash(e.target === pid ? '😎 Le peuple t’a gardé !' : '😏 Le favori survit !', `Référendum rejeté · ${e.yes}/${e.total} pour`, e.target === pid ? 'good' : 'bad', 2000);
+        if (e.target === pid) sfx('win'); else { sfx('trombone'); }
+        break;
+      case 'suspSkip':
+        toast(`🚫 ${e.actor === pid ? 'Tu es suspendu·e : ton tour passe' : esc(nameOf(e.actor)) + ' est suspendu·e : tour passé'}${e.left ? ` (encore ${e.left})` : ''}.`, e.actor === pid ? 'me' : 'info');
+        break;
+      case 'reinstated':
+        toast(`↩️ ${e.actor === pid ? 'Ta suspension est terminée' : esc(nameOf(e.actor)) + ' fait son retour'} !`, 'info');
+        break;
       case 'duelWon':
         flash(`⚡ ${nm(e.actor)} ${verb(e.actor, 'dégaines', 'dégaine')} !`, `${cn} ${e.actor === pid ? 'est à toi' : 'passe chez ' + esc(nameOf(e.actor))} · +${e.pts}${e.combo ? ' 🔥 COMBO' : ''}`, e.actor === pid ? 'good' : e.target === pid ? 'bad' : 'neutral', 1600);
         sfx(e.actor === pid ? 'win' : e.target === pid ? 'lose' : 'draw');
-        if (e.actor === pid) { confetti([FAM[CARD[e.card].f].c, '#ffe27a', '#ffffff'], { n: e.combo ? 90 : 50 }); rumble('win'); }
+        if (e.actor === pid) { confetti([FAM[CARD[e.card].f].c, '#ffe27a', '#ffffff'], { n: e.combo ? 90 : 50 }); rumble('win'); setTimeout(() => tribun(e.good), 900); }
         else if (e.target === pid) rumble('hit');
+        favReact(e.fav, e.actor, e.target, e.anti);
         break;
       case 'duelDef': {
         const keep = e.target === pid ? `Tu gardes ${cn}` : `${esc(nameOf(e.target))} garde ${cn}`;
@@ -435,8 +520,9 @@
         const steal = !e.stolen ? '' : e.actor === pid ? ` et te vole ${sn}` : e.target === pid ? ` et tu voles ${sn} à ${esc(nameOf(e.actor))}` : ` et vole ${sn} à ${esc(nameOf(e.actor))}`;
         flash(`🛡 ${nm(e.target)} ${verb(e.target, 'défends', 'défend')} !`, `${keep}${steal} · +${e.pts}${e.combo ? ' 🔥' : ''}`, e.target === pid ? 'good' : e.actor === pid ? 'bad' : 'neutral', 1900);
         sfx(e.target === pid ? 'win' : e.actor === pid ? 'lose' : 'draw');
-        if (e.target === pid) { confetti(['#7cc4ff', '#ffffff', FAM[CARD[e.card].f].c], { n: 50 }); rumble('win'); }
+        if (e.target === pid) { confetti(['#7cc4ff', '#ffffff', FAM[CARD[e.card].f].c], { n: 50 }); rumble('win'); setTimeout(() => tribun(e.good), 900); }
         else if (e.actor === pid) rumble(e.stolen ? 'steal' : 'hit');
+        favReact(e.fav, e.target, e.actor, e.anti);
         break;
       }
       case 'duelNone':
@@ -454,6 +540,16 @@
         sfx('family'); rumble((e.winners || []).includes(pid) ? 'quake' : 'light');
         confetti(ALLC.concat(['#ffffff']), { rain: true, n: (e.winners || []).includes(pid) ? 220 : 90, dur: 3500 });
         break;
+    }
+  }
+
+  function favReact(fav, winner, loser, anti) {
+    if (!fav) return;
+    if (winner === fav) setTimeout(() => annoy(fav), 1700);
+    else if (loser === fav) {
+      FX.wobble = true;
+      setTimeout(() => { const c = document.querySelector('.pl.fav .crown'); if (c) { c.classList.remove('wobble'); void c.offsetWidth; c.classList.add('wobble'); } }, 50);
+      toast(fav === pid ? '📉 Tu chutes dans les sondages !' : `📉 Le favori chute dans les sondages !${anti ? ' (+1 bonus anti-favori)' : ''}`, fav === pid ? 'me' : 'good', 2600);
     }
   }
 
@@ -535,6 +631,7 @@
         <button class="btn" data-act="create">Créer une autre partie</button>` :
         `<button class="btn primary big" data-act="create">Créer une partie</button>
         <div class="join-row"><input id="code" maxlength="4" placeholder="CODE" autocapitalize="characters" autocomplete="off"><button class="btn" data-act="join">Rejoindre</button></div>`}
+      <button class="btn" data-act="solo">🎯 Réviser seul (quiz de 10 questions)</button>
       <button class="btn ghost" data-act="cards">📚 Consulter les 42 cartes</button>
       <details class="rules"><summary>Règles express</summary>
         <ol>
@@ -544,8 +641,18 @@
           <li>Tu gagnes : la carte est à toi, tu rejoues. Il défend : il la garde, et si tu t’es trompé il te vole une carte.</li>
           <li>Il ne l’a pas : pioche. Bonne pioche = tu rejoues. 👁 indique les cartes dont tout le monde a vu le propriétaire.</li>
           <li>Points : bon argument +1 (+2 en série 🔥), famille posée +3. Le plus haut score gagne.</li>
+          <li><i class="sash" role="img" aria-label="écharpe tricolore"></i> L’<b>écharpe tricolore</b> distingue le favori (vainqueur de l’échauffement ou de la partie précédente) part avec +2. Le battre en duel rapporte +1. Le dépasser au score, c’est l’<b>alternance</b> : l’écharpe passe à celui qui prend la tête des intentions de vote.</li>
+          <li>🗳 Chaque joueur a un <b>RIC révocatoire</b> par partie : si la majorité vote oui, le favori est suspendu 1 à 3 tours (durée votée) et ne peut plus défendre ses cartes.</li>
+          <li>Pendant un duel, les autres peuvent lancer des 🍅 ou des 👏 sur les duellistes.</li>
         </ol></details>
     </section>`;
+  }
+
+  function palmares() {
+    const P = S.palmares || {};
+    const list = S.players.filter(p => P[p.id]).sort((a, b) => P[b.id] - P[a.id]);
+    if (!list.length) return '';
+    return `<div class="palm"><b>🏛 Palmarès du salon</b>${list.map(p => `<span>${esc(p.name)} ${'<i class="sash" role="img" aria-label="écharpe tricolore"></i>'.repeat(Math.min(P[p.id], 5))}${P[p.id] > 5 ? '×' + P[p.id] : ''}${S.lastWinner === p.id ? ' <small>(président·e sortant·e)</small>' : ''}</span>`).join('')}</div>`;
   }
 
   function renderLobby() {
@@ -563,9 +670,12 @@
       <div class="chrono"><span>⏱ Chrono 20 s par tour</span>
         <button class="sw ${st.chrono ? 'on' : ''}" data-act="chrono" ${isHost ? '' : 'disabled'} aria-pressed="${st.chrono}"><i></i></button></div>
       <h2>Joueurs (${S.players.length}/6)</h2>
-      <ul class="plist">${S.players.map(p => `<li><span>${esc(p.name)}${p.id === pid ? ' (toi)' : ''}${p.id === S.hostId ? ' 👑' : ''}</span>
+      <ul class="plist">${S.players.map(p => `<li><span>${esc(p.name)}${p.id === pid ? ' (toi)' : ''}${p.id === S.hostId ? ' <small class="hosttag">hôte</small>' : ''}</span>
         ${isHost && p.id !== pid ? `<button class="x" data-act="kick" data-id="${esc(p.id)}" aria-label="Retirer">✕</button>` : ''}</li>`).join('')}</ul>
-      ${isHost ? `<button class="btn primary big" data-act="start" ${S.players.length < 2 ? 'disabled' : ''}>Lancer la partie</button>${S.players.length < 2 ? '<p class="small">Il faut au moins 2 joueurs.</p>' : ''}`
+      ${palmares()}
+      ${isHost ? `<button class="btn primary big" data-act="warmup" ${S.players.length < 2 ? 'disabled' : ''}>🎯 Lancer avec échauffement</button>
+        <button class="btn" data-act="start" ${S.players.length < 2 ? 'disabled' : ''}>Lancer directement</button>
+        <p class="small">L’échauffement : 5 questions pour désigner qui porte l’écharpe tricolore <i class="sash" role="img" aria-label="écharpe tricolore"></i>.</p>${S.players.length < 2 ? '<p class="small">Il faut au moins 2 joueurs.</p>' : ''}`
         : '<p class="wait">L’hôte va lancer la partie…</p>'}
       <button class="btn ghost" data-act="quit">Quitter</button>
     </section>`;
@@ -575,11 +685,119 @@
     box.dataset.url = url;
   }
 
+  const PCOL = ['#e5397a', '#2f8fd8', '#f2a400', '#2f9e5b', '#8a5bd6', '#e0642c'];
+  const pcol = id => PCOL[Math.max(0, S.players.findIndex(p => p.id === id)) % PCOL.length];
+  function pollBar() {
+    const tot = S.players.reduce((a, p) => a + Math.max(0, S.scores[p.id] || 0), 0);
+    if (!tot) return '';
+    return `<div class="poll" aria-label="Intentions de vote"><span class="poll-l">📊 Intentions de vote</span><div class="poll-b">${S.players.map(p => {
+      const v = Math.max(0, S.scores[p.id] || 0), pc = Math.round(100 * v / tot);
+      return v ? `<i style="width:${(100 * v / tot).toFixed(1)}%;background:${pcol(p.id)}" title="${esc(p.name)}">${pc >= 14 ? esc(p.name.slice(0, 8)) + ' ' + pc + '%' : ''}</i>` : '';
+    }).join('')}</div></div>`;
+  }
+  /* ── Échauffement : quiz commun avant la partie ── */
+  let WQ = null; // { gid, i, good, t0, done, lock }
+  function renderWarmup() {
+    const W = S.warmup;
+    if (!WQ || WQ.gid !== S.gid) WQ = { gid: S.gid, i: 0, good: 0, t0: performance.now(), done: !!W.results[pid], lock: false };
+    if (WQ.done || W.results[pid]) { WQ.done = true; renderWarmupWait(); return; }
+    if (document.getElementById('wq') && Number(document.getElementById('wq').dataset.i) === WQ.i) { updateWarmupStatus(); return; }
+    const q = W.questions[WQ.i];
+    $app.innerHTML = `<section class="screen warm">
+      <div class="warm-h"><span class="duel-tag">🎯 ÉCHAUFFEMENT</span><span>${WQ.i + 1}/${W.questions.length}</span></div>
+      ${timerBar(W.deadline, E.WARMUP_MS, 'duel-t')}
+      <p class="small">Le meilleur reçoit <b>l’écharpe tricolore <i class="sash" role="img" aria-label="écharpe tricolore"></i></b> (+${E.FAV_BONUS} pts)… et la cible de tous.</p>
+      ${quizCard(q, WQ.i)}
+      <p class="small" id="wstatus"></p>
+    </section>`;
+    updateWarmupStatus();
+    tickBars();
+  }
+  function quizCard(q, i) {
+    const c = CARD[q.card];
+    return `<div class="qcard" id="wq" data-i="${i}" style="${famStyle(c.f)}">
+      <p class="qsub">${esc(q.sub)}</p>
+      <h2 class="qq">${esc(q.q)}</h2>
+      ${q.type !== 'fact' ? `<img class="qimg" src="img/${c.id}.webp" alt="">` : ''}
+      <div class="qopts">${q.options.map((o, k) => `<button class="opt" data-act="qans" data-k="${k}">${esc(o)}</button>`).join('')}</div>
+    </div>`;
+  }
+  function updateWarmupStatus() {
+    const el = document.getElementById('wstatus'); if (!el) return;
+    const done = S.players.filter(p => S.warmup.results[p.id]).length;
+    el.textContent = `${done}/${S.players.length} joueurs ont terminé`;
+  }
+  function renderWarmupWait() {
+    const W = S.warmup;
+    $app.innerHTML = `<section class="screen warm center">
+      <div class="warm-h"><span class="duel-tag">🎯 ÉCHAUFFEMENT</span></div>
+      ${timerBar(W.deadline, E.WARMUP_MS, 'duel-t')}
+      <h2>Tu as ${W.results[pid] ? W.results[pid].good : WQ.good}/${W.questions.length} bonnes réponses</h2>
+      <p class="wait">En attente des autres candidats…</p>
+      <ul class="plist">${S.players.map(p => `<li><span>${esc(p.name)}${p.id === pid ? ' (toi)' : ''}</span><span>${W.results[p.id] ? '✅ ' + W.results[p.id].good + '/' + W.questions.length : '⏳'}</span></li>`).join('')}</ul>
+    </section>`;
+    tickBars();
+  }
+  function warmupAnswer(btn) {
+    if (!WQ || WQ.lock || WQ.done) return;
+    const q = S.warmup.questions[WQ.i];
+    const k = Number(btn.dataset.k);
+    WQ.lock = true;
+    const ok = k === q.correct;
+    if (ok) WQ.good++;
+    document.querySelectorAll('#wq .opt').forEach((b, j) => { b.disabled = true; if (j === q.correct) b.classList.add('right'); else if (j === k) b.classList.add('wrong'); });
+    sfx(ok ? 'win' : 'lose'); rumble(ok ? 'light' : 'hit');
+    setTimeout(() => {
+      WQ.lock = false; WQ.i++;
+      if (!S || S.phase !== 'warmup') return;
+      if (WQ.i >= S.warmup.questions.length) {
+        WQ.done = true;
+        act({ t: 'quizDone', good: WQ.good, ms: Math.round(performance.now() - WQ.t0) });
+        if (S && S.phase === 'warmup') renderWarmupWait();
+      } else renderWarmup();
+    }, ok ? 650 : 1100);
+  }
+
+  /* ── Réviser seul (depuis l'accueil) ── */
+  let SOLO = null;
+  function openSolo() {
+    SOLO = { qs: window.Quiz.make(KIT, 10), i: 0, good: 0, lock: false };
+    soloRender();
+  }
+  function soloRender() {
+    if (SOLO.i >= SOLO.qs.length) {
+      const g = SOLO.good, n = SOLO.qs.length;
+      openModal(`<div class="center solo-end"><div class="duel-tag">🎯 RÉVISION</div><h2>${g}/${n}</h2>
+        <p>${g >= 9 ? 'Tribun·e confirmé·e ! 🎤' : g >= 6 ? 'Bon niveau de meeting 👏' : 'Encore un tour de révision ? 📚'}</p>
+        <button class="btn primary big" data-act="solo">Rejouer</button><button class="btn ghost" data-act="close">Fermer</button></div>`, 'full');
+      if (g >= 6) confetti(ALLC, { n: 90 });
+      return;
+    }
+    const q = SOLO.qs[SOLO.i];
+    openModal(`<div class="solo"><div class="warm-h"><span class="duel-tag">🎯 RÉVISION</span><span>${SOLO.i + 1}/${SOLO.qs.length} · ${SOLO.good} ✅</span></div>
+      ${quizCard(q, SOLO.i).replace(/data-act="qans"/g, 'data-act="sans"')}<div id="scorr"></div></div>`, 'full');
+  }
+  function soloAnswer(btn) {
+    if (!SOLO || SOLO.lock) return;
+    const q = SOLO.qs[SOLO.i], k = Number(btn.dataset.k), ok = k === q.correct;
+    SOLO.lock = true; if (ok) SOLO.good++;
+    document.querySelectorAll('#wq .opt').forEach((b, j) => { b.disabled = true; if (j === q.correct) b.classList.add('right'); else if (j === k) b.classList.add('wrong'); });
+    sfx(ok ? 'win' : 'lose'); rumble(ok ? 'light' : 'hit');
+    const c = CARD[q.card];
+    document.getElementById('scorr').innerHTML = `<div class="corr ${ok ? 'ok' : 'ko'}"><b>${ok ? '✅ Bien vu !' : '❌ Raté.'}</b>
+      ${q.full ? `<p>${esc(c.nom)} ${esc(c.idee)} → <i>${esc(q.full)}</i></p><button class="btn ghost small-btn" data-act="say" data-t="${esc(q.full)}">🎤 Écouter en tribun</button>` : `<p>Carte : ${esc(c.nom)} ${esc(c.idee)}</p>`}
+      <button class="btn primary big" data-act="snext">Question suivante</button></div>`;
+    const sc = document.getElementById('scorr'); if (sc) sc.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
   function scoreboard() {
     return `<div class="players">${S.players.map(p => {
       const on = ONLINE[p.id] !== false, st = (S.streak || {})[p.id] || 0;
-      return `<div class="pl ${S.turn === p.id ? 'turn' : ''} ${on ? '' : 'off'} ${p.id === pid ? 'me' : ''}">
-        <span class="pl-name">${esc(p.name)}${p.id === S.hostId ? ' 👑' : ''}${st >= 2 ? ' 🔥' : ''}</span>
+      const fav = S.favori === p.id, susp = (S.suspended || {})[p.id] || 0;
+      return `<div class="pl ${S.turn === p.id ? 'turn' : ''} ${on ? '' : 'off'} ${p.id === pid ? 'me' : ''} ${fav ? 'fav' : ''} ${susp ? 'susp' : ''}" style="--pc:${pcol(p.id)}">
+        ${fav ? `<span class="crown ${FX.wobble ? 'wobble' : ''} ${FX.crownIn ? 'drop' : ''}"><i class="sash big"></i></span>` : ''}
+        ${susp ? `<span class="suspbadge">🚫 ${susp}</span>` : ''}
+        <span class="pl-name">${esc(p.name)}${p.id === S.hostId ? ' <small class="hosttag">hôte</small>' : ''}${st >= 2 ? ' 🔥' : ''}</span>
         <span class="pl-score ${FX.bump.has(p.id) ? 'bump' : ''}">${S.scores[p.id] || 0}<small> pts</small></span>
         <span class="pl-stats">🂠 ${(S.hands[p.id] || []).length} · ${(S.posed[p.id] || []).map(f => `<i class="d" style="${famStyle(f)}"></i>`).join('') || '—'}</span></div>`;
     }).join('')}</div>`;
@@ -592,7 +810,14 @@
       const st = id => p.status[id] === 'ok' ? '✅' : p.status[id] === 'ko' ? '❌' : '…';
       return `<div class="panel duelwatch">${timerBar(p.deadline, E.DUEL_MS)}
         <p>⚔️ <b>${esc(nameOf(p.asker))}</b> ${st(p.asker)} <i>vs</i> <b>${esc(nameOf(p.target))}</b> ${st(p.target)} pour <b>${esc(c.nom)}</b></p>
-        <p class="small">« ${esc(c.idee)} »</p></div>`;
+        <p class="small">« ${esc(c.idee)} »</p>
+        ${p.asker !== pid && p.target !== pid ? `<div class="throws"><button class="throw" data-act="throw" data-k="tomato">🍅 Tomate</button><button class="throw" data-act="throw" data-k="clap">👏 Bravo</button></div>` : ''}</div>`;
+    }
+    if (S.vote) {
+      const v = S.vote, nv = Object.keys(v.ballots).length, ne = S.players.length - 1;
+      return `<div class="panel votewatch">${timerBar(v.deadline, E.RIC_MS)}
+        <p>🗳 <b>Référendum révocatoire</b> contre <b>${esc(nameOf(v.target))}</b> <i class="sash" role="img" aria-label="écharpe tricolore"></i></p>
+        <p class="small">${v.target === pid ? '😰 Le peuple vote ta révocation…' : (v.ballots[pid] != null ? 'A voté !' : '')} ${nv}/${ne} bulletins</p></div>`;
     }
     if (S.turn !== pid) {
       const off = ONLINE[S.turn] === false;
@@ -618,6 +843,89 @@
           }).join('')}</div></div>`;
       }).join('')}
     </div>`;
+  }
+
+  function ricBar() {
+    if (!S.favori || S.pending || S.vote) return '';
+    const err = E.canRic(S, pid);
+    if (err) return '';
+    return `<button class="ricbtn" data-act="ricAsk">🗳 RIC révocatoire contre ${esc(nameOf(S.favori))} <i class="sash" role="img" aria-label="écharpe tricolore"></i> <small>(1 par partie)</small></button>`;
+  }
+
+  /* ── vote du référendum (fenêtre sur les téléphones des électeurs) ── */
+  let voteKey = null;
+  function syncVote() {
+    const v = S && S.phase === 'play' ? S.vote : null;
+    const mustVote = v && v.target !== pid && v.ballots[pid] == null && voteKey !== 'voted:' + v.deadline;
+    if (!mustVote) { if (document.getElementById('votebox')) closeModal(); return; }
+    const key = v.initiator + v.deadline;
+    if (voteKey === key && document.getElementById('votebox')) return;
+    voteKey = key;
+    openModal(`<div id="votebox" class="votebox">
+      <div class="duel-h"><span class="duel-tag">🗳 RIC</span><span class="duel-vs">${esc(nameOf(v.initiator))} propose</span></div>
+      ${timerBar(v.deadline, E.RIC_MS, 'duel-t')}
+      <h2>Révoquer ${esc(nameOf(v.target))} <i class="sash" role="img" aria-label="écharpe tricolore"></i> ?</h2>
+      <p class="small">S’il est révoqué, le favori passe ses tours et ne peut plus défendre ses cartes. La majorité des votants décide ; la durée retenue est la médiane des « oui ».</p>
+      <button class="btn big" data-act="vote" data-c="0">✋ Non, il reste</button>
+      <div class="voteyes">${[1, 2, 3].map(n => `<button class="btn primary big" data-act="vote" data-c="${n}">Oui · ${n} tour${n > 1 ? 's' : ''}</button>`).join('')}</div>
+    </div>`, 'duel');
+  }
+
+  /* ── tomates et applaudissements ── */
+  let lastThrow = 0;
+  function sendThrow(k) {
+    const now = Date.now();
+    if (now - lastThrow < 700 || !S || !S.pending) return;
+    lastThrow = now;
+    const m = { t: 'fx', k, from: pid, name: me.name, to: [S.pending.asker, S.pending.target] };
+    net && net.send(m);
+    toast(k === 'tomato' ? '🍅 Tomate lancée !' : '👏 Applaudissements envoyés !', 'info', 1200);
+  }
+  function receiveThrow(m) {
+    if (!m || !Array.isArray(m.to) || !m.to.includes(pid) || (m.k !== 'tomato' && m.k !== 'clap')) return;
+    const who = String(m.name || '').slice(0, 20);
+    if (m.k === 'tomato') {
+      const el = document.createElement('div');
+      el.className = 'splat';
+      const x = 15 + Math.random() * 70, y = 20 + Math.random() * 55;
+      el.style.left = x + '%'; el.style.top = y + '%';
+      el.innerHTML = `<span class="tom">🍅</span><span class="blot"></span><small>${esc(who)}</small>`;
+      document.body.appendChild(el);
+      setTimeout(() => { sfx('splat'); rumble('light'); }, 380);
+      setTimeout(() => el.remove(), 3200);
+    } else {
+      for (let i = 0; i < 6; i++) {
+        const el = document.createElement('div');
+        el.className = 'clapfx'; el.textContent = '👏';
+        el.style.left = (10 + Math.random() * 80) + '%'; el.style.animationDelay = (i * 90) + 'ms';
+        document.body.appendChild(el);
+        setTimeout(() => el.remove(), 2200);
+      }
+      const tag = document.createElement('div'); tag.className = 'claptag'; tag.textContent = '👏 ' + who;
+      document.body.appendChild(tag); setTimeout(() => tag.remove(), 2000);
+      sfx('clap');
+    }
+  }
+
+  /* ── dépouillement : bulletins qui tombent dans l'urne (alternance) ── */
+  function urne() {
+    const el = document.createElement('div');
+    el.className = 'urne';
+    el.innerHTML = '<span class="ballot b1">✉️</span><span class="ballot b2">✉️</span><span class="ballot b3">✉️</span><span class="box">🗳️</span><span class="crownup"><i class="sash big"></i></span>';
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 2400);
+  }
+
+  /* ── animation « Encore lui ! » quand le favori tient ── */
+  const ANNOY = ['Encore lui ! 🙄', 'Inarrêtable… 😏', 'Sondage : 87 % d’opinions favorables', 'Il ne lâche rien 😤', 'Le favori se moque de vous 😎', 'Personne pour l’arrêter ?'];
+  function annoy(favId) {
+    if (favId === pid) { flash('😎 Inarrêtable !', 'Tu gardes l’écharpe', 'family', 1300); sfx('win'); return; }
+    const el = document.createElement('div');
+    el.className = 'annoy';
+    el.innerHTML = `<span class="smug">😏</span><b>${esc(ANNOY[Math.floor(Math.random() * ANNOY.length)])}</b><small>${esc(nameOf(favId))} <i class="sash" role="img" aria-label="écharpe tricolore"></i></small>`;
+    document.body.appendChild(el);
+    sfx('trombone');
+    setTimeout(() => el.remove(), 2600);
   }
 
   function lastArgument() {
@@ -648,7 +956,9 @@
         <button class="icon" data-act="cards" aria-label="Toutes les cartes">📚</button>
         <button class="icon" data-act="menu" aria-label="Menu">⋯</button></div>
       ${scoreboard()}
+      ${pollBar()}
       ${actionPanel()}
+      ${ricBar()}
       ${lastArgument()}
       <h2 class="sec">Ma main <small>touche une carte pour lire ses arguments</small></h2>
       <div class="hand ${FX.lost ? 'lost' : ''}">${handView()}</div>
@@ -666,7 +976,9 @@
       <ol class="podium">${rank.map((r, i) => `<li class="r${i}"><span class="pos">${['🥇', '🥈', '🥉'][i] || i + 1}</span><b>${esc(r.p.name)}</b>
         <span class="sc">${r.sc} pts</span><span class="dots">${(S.posed[r.p.id] || []).map(f => `<i class="d" style="${famStyle(f)}"></i>`).join('')}</span></li>`).join('')}</ol>
       ${HOST ? `<div class="modes">${Object.entries(E.MODES).map(([k, m]) => `<button class="mode ${S.settings.mode === k ? 'on' : ''}" data-act="mode" data-m="${k}"><b>${m.label}</b><span>${m.fams} familles</span></button>`).join('')}</div>
-        <button class="btn primary big" data-act="replay">Revanche !</button>` : '<p class="wait">L’hôte peut lancer la revanche.</p>'}
+        <button class="btn primary big" data-act="warmup">🎯 Revanche avec échauffement</button>
+        <button class="btn" data-act="replay">Revanche directe (le vainqueur garde l’écharpe <i class="sash" role="img" aria-label="écharpe tricolore"></i>)</button>` : '<p class="wait">L’hôte peut lancer la revanche.</p>'}
+      ${palmares()}
       <button class="btn ghost" data-act="cards">📚 Revoir les cartes</button>
       <button class="btn ghost" data-act="quit">Quitter</button>
     </section>`;
@@ -678,6 +990,7 @@
     if (!me.room) { renderHome(); return; }
     if (!S) return;
     if (S.phase === 'lobby') renderLobby();
+    else if (S.phase === 'warmup') renderWarmup();
     else if (S.phase === 'play') renderGame();
     else { if (document.getElementById('duel')) closeModal(); renderEnd(); }
   }
@@ -753,7 +1066,7 @@
 
   document.addEventListener('click', async ev => {
     const b = ev.target.closest('[data-act]');
-    if (!b) { if (ev.target === $overlay && !document.getElementById('duel')) closeModal(); return; }
+    if (!b) { if (ev.target === $overlay && !document.getElementById('duel') && !document.getElementById('votebox')) closeModal(); return; }
     const a = b.dataset.act;
     if (a === 'pick' || a === 'askTo' || a === 'answer') { tapHaptic(); if (navigator.vibrate) rumble('tap'); }
     const nameInput = document.getElementById('name');
@@ -788,6 +1101,28 @@
       case 'mode': if (HOST) { E.setSettings(HOST.s, { mode: b.dataset.m }); hostCommit(); } break;
       case 'chrono': if (HOST) { E.setSettings(HOST.s, { chrono: !HOST.s.settings.chrono }); hostCommit(); } break;
       case 'kick': if (HOST) { E.removePlayer(HOST.s, b.dataset.id); hostCommit(); } break;
+      case 'warmup': if (HOST) { closeModal(); const r = E.startWarmup(HOST.s, window.Quiz.make(KIT, 5), Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
+      case 'qans': warmupAnswer(b); break;
+      case 'solo': openSolo(); break;
+      case 'sans': soloAnswer(b); break;
+      case 'snext': SOLO.i++; SOLO.lock = false; soloRender(); break;
+      case 'say': tribun(b.dataset.t, { crowd: true }); break;
+      case 'throw': sendThrow(b.dataset.k); break;
+      case 'ricAsk': {
+        const err = E.canRic(S, pid); if (err) { toast(esc(err), 'info'); break; }
+        openModal(`<div class="center"><div class="duel-tag">🗳 RIC</div><h2>Révoquer ${esc(nameOf(S.favori))} <i class="sash" role="img" aria-label="écharpe tricolore"></i> ?</h2>
+          <p>Tous les autres joueurs votent pendant 15 s. Si la majorité dit oui, le favori est suspendu 1 à 3 tours (la durée est votée) et ne peut plus défendre ses cartes.</p>
+          <p class="small">Un seul RIC par joueur et par partie.</p>
+          <button class="btn primary big" data-act="ricGo">🗳 Lancer le référendum</button></div>`, 'sheet');
+        break;
+      }
+      case 'ricGo': closeModal(); act({ t: 'ric' }); break;
+      case 'vote': closeModal(); if (S && S.vote) voteKey = 'voted:' + S.vote.deadline; act({ t: 'vote', choice: Number(b.dataset.c) }); toast('🗳 A voté !', 'info', 1500); break;
+      case 'voice':
+        voiceOn = !voiceOn; gset('7f-voice', voiceOn ? '1' : '0');
+        b.textContent = '🎤 Voix du tribun : ' + (voiceOn ? 'oui' : 'non');
+        if (voiceOn) tribun('Mes chers amis, le jeu des sept familles est ouvert !', { crowd: true }); else if ('speechSynthesis' in window) speechSynthesis.cancel();
+        break;
       case 'start': if (HOST) { const r = E.start(HOST.s, KIT, Math.random, Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
       case 'replay': if (HOST) { E.start(HOST.s, KIT, Math.random, Date.now()); hostCommit(); } break;
       case 'skip': if (HOST && confirm('Passer le tour de ' + nameOf(S.turn) + ' ?')) { E.skip(HOST.s, HOST.secret, Date.now()); hostCommit(); } break;
@@ -814,6 +1149,7 @@
       case 'libF': $overlay.dataset.libf = b.dataset.f; document.querySelectorAll('#libf .chip').forEach(x => x.classList.toggle('on', x === b)); libRefresh(); break;
       case 'menu':
         openModal(`<div class="menu"><h2>Partie ${esc(S.room)}</h2>
+          <button class="btn" data-act="voice">🎤 Voix du tribun : ${voiceOn ? 'oui' : 'non'}</button>
           <button class="btn" data-act="vib">📳 Vibrations et secousses : ${rumbleOn ? 'oui' : 'non'}</button>
           <button class="btn" data-act="showqr">Afficher le QR code</button>
           <button class="btn" data-act="cards">📚 Consulter les cartes</button>
