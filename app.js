@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 12;   // à augmenter à chaque mise à jour (comme VERSION dans sw.js)
+  const APP_VERSION = 13;   // à augmenter à chaque mise à jour (comme VERSION dans sw.js)
   const E = window.Engine;
   const KIT = window.KIT;
   const CARD = Object.fromEntries(KIT.cartes.map(c => [c.id, c]));
@@ -160,6 +160,11 @@
   function tribun(text, opts) {
     opts = opts || {};
     if (!text) return false;
+    if (opts.card) {
+      const i = CARD[opts.card] ? CARD[opts.card].args.indexOf(text) : -1;
+      const k = opts.card + '|' + i;
+      if (i >= 0 && recKeys.has(k)) { if (voiceOn || opts.user) playRecording(k, opts); return true; }
+    }
     if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
       if (opts.user) toast('🔇 La lecture vocale n’est pas disponible dans ce navigateur. Ouvre le jeu dans Chrome (Android) ou Safari (iPhone).', 'info', 4500);
       return false;
@@ -176,10 +181,13 @@
         if (v) u.voice = v;
         u.lang = (v && v.lang) || 'fr-FR';
         const last = i === parts.length - 1;
-        u.rate = last ? 0.85 : 0.92;      // débit posé, qui ralentit sur la chute
-        u.pitch = last ? 1.0 : 0.85;      // voix grave, qui remonte pour finir
+        const excl = /!\s*$/.test(t);
+        u.rate = last ? 0.8 : (excl ? 0.95 : 0.9);   // débit posé, qui ralentit sur la chute
+        u.pitch = last ? 1.08 : (excl ? 1.0 : 0.82); // voix grave, qui monte sur les exclamations et la chute
+        // la clameur démarre juste avant la fin de la dernière phrase
+        if (last && opts.crowd !== false) u.onstart = () => setTimeout(() => sfx('crowd'), Math.max(600, t.length * 55));
         u.volume = 1;
-        if (last) u.onend = () => { clearInterval(keepAlive); keepAlive = null; if (opts.crowd !== false) sfx('crowd'); if (speakingBtn) { speakingBtn.textContent = speakingBtn.dataset.label; speakingBtn = null; } };
+        if (last) u.onend = () => { clearInterval(keepAlive); keepAlive = null; if (speakingBtn) { speakingBtn.textContent = speakingBtn.dataset.label; speakingBtn = null; } };
         u.onerror = ev => {
           clearInterval(keepAlive); keepAlive = null;
           if (opts.user && ev && ev.error && ev.error !== 'interrupted' && ev.error !== 'canceled') toast('🔇 Lecture impossible (' + esc(ev.error) + '). Vérifie le volume et le mode silencieux.', 'info', 4500);
@@ -198,6 +206,83 @@
     } catch (e) { if (opts.user) toast('🔇 Lecture impossible sur ce navigateur.', 'info'); return false; }
     return true;
   }
+  /* ───────── Ma voix de tribun : enregistrements personnels, gardés sur ce téléphone ───────── */
+  const VDB = (() => {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((res, rej) => {
+      try {
+        const r = indexedDB.open('jeu7f-voix', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('rec');
+        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+      } catch (e) { rej(e); }
+    }));
+    const tx = (mode, fn) => open().then(db => new Promise((res, rej) => { const t = db.transaction('rec', mode); const st = t.objectStore('rec'); const q = fn(st); t.oncomplete = () => res(q && q.result); t.onerror = () => rej(t.error); }));
+    return {
+      get: k => tx('readonly', st => st.get(k)),
+      put: (k, v) => tx('readwrite', st => st.put(v, k)),
+      del: k => tx('readwrite', st => st.delete(k)),
+      keys: () => tx('readonly', st => st.getAllKeys())
+    };
+  })();
+  const recKeys = new Set();
+  VDB.keys().then(ks => { (ks || []).forEach(k => recKeys.add(k)); }).catch(() => { /* stockage indisponible */ });
+  const canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  function voiceTools(cardId, i) {
+    if (!canRecord) return '';
+    const k = cardId + '|' + i, has = recKeys.has(k);
+    return `<span class="vtools" data-k="${k}">
+      <button class="vbtn" data-act="rec" data-k="${k}">${has ? '🎙 Refaire' : '🎙 Ma voix'}</button>
+      ${has ? `<button class="vbtn" data-act="play" data-k="${k}">▶︎ Écouter</button><button class="vbtn" data-act="delrec" data-k="${k}" aria-label="Supprimer">🗑</button>` : ''}</span>`;
+  }
+  function refreshVoiceTools(k) {
+    document.querySelectorAll(`.vtools[data-k="${k}"]`).forEach(el => {
+      const [cid, i] = k.split('|');
+      el.outerHTML = voiceTools(cid, Number(i));
+    });
+  }
+  let rec = null; // { k, mr, chunks, stream, t0, timer, btn }
+  async function toggleRecord(btn) {
+    const k = btn.dataset.k;
+    if (rec) { const same = rec.k === k; rec.mr.stop(); if (same) return; }
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+    catch (e) { toast('🎙 Micro refusé ou indisponible. Autorise le micro pour ce site dans les réglages du navigateur.', 'info', 4500); return; }
+    stopTribun();
+    const mime = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg'].find(m => window.MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || '';
+    const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    const chunks = [];
+    rec = { k, mr, chunks, stream, t0: Date.now(), btn };
+    mr.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+    mr.onstop = async () => {
+      clearInterval(rec.timer); stream.getTracks().forEach(t => t.stop());
+      const blob = new Blob(chunks, { type: mr.mimeType || mime || 'audio/webm' });
+      const dur = (Date.now() - rec.t0) / 1000;
+      rec = null;
+      if (dur < 1 || !blob.size) { toast('Enregistrement trop court.', 'info'); refreshVoiceTools(k); return; }
+      try { await VDB.put(k, blob); recKeys.add(k); toast('🎙 Ta version est enregistrée sur ce téléphone.', 'good', 2500); sfx('win'); }
+      catch (e) { toast('Impossible d’enregistrer (stockage plein ou navigation privée).', 'info', 4000); }
+      refreshVoiceTools(k);
+    };
+    mr.start();
+    btn.classList.add('recording');
+    const upd = () => { const sec = Math.floor((Date.now() - (rec ? rec.t0 : Date.now())) / 1000); btn.textContent = `⏺ Stop ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; if (sec >= 60 && rec) rec.mr.stop(); };
+    upd(); rec.timer = setInterval(upd, 250);
+    rumble('tap');
+  }
+  let recAudio = null;
+  async function playRecording(k, opts) {
+    opts = opts || {};
+    try {
+      const blob = await VDB.get(k); if (!blob) return false;
+      stopTribun();
+      if (recAudio) { recAudio.pause(); URL.revokeObjectURL(recAudio.src); }
+      recAudio = new Audio(URL.createObjectURL(blob));
+      recAudio.onended = () => { if (opts.crowd !== false) sfx('crowd'); };
+      await recAudio.play();
+      return true;
+    } catch (e) { return false; }
+  }
+
   /* iPhone : la première lecture doit partir d'un toucher. On « déverrouille » la voix au premier appui. */
   let voiceUnlocked = false;
   function unlockVoice() {
@@ -457,8 +542,9 @@
       <header class="card-h"><span class="card-name">${esc(c.nom)}</span><span class="card-num">${c.n}</span><span class="card-fam">${esc(famLabel(c.f))}</span></header>
       <p class="card-idee">${esc(c.idee)}</p>
       <img class="card-img" src="img/${c.id}.webp" alt="" loading="lazy">
-      <ul class="card-args">${c.args.map(a => `<li class="${good === a ? 'good' : ''}">${esc(a)}</li>`).join('')}</ul>
+      <ul class="card-args">${c.args.map((a, i) => `<li class="${good === a ? 'good' : ''}">${esc(a)}${voiceTools(c.id, i)}</li>`).join('')}</ul>
       <button class="btn small-btn tribun-btn" data-act="say" data-t="${esc(c.args.join(' '))}">🎤 Écouter en mode tribun</button>
+      <p class="small vhint">🎙 Enregistre ta version d’un argument : c’est ta voix qu’on entendra quand tu gagnes un duel avec lui.</p>
     </article>`;
   }
 
@@ -567,7 +653,7 @@
       case 'duelWon':
         flash(`⚡ ${nm(e.actor)} ${verb(e.actor, 'dégaines', 'dégaine')} !`, `${cn} ${e.actor === pid ? 'est à toi' : 'passe chez ' + esc(nameOf(e.actor))} · +${e.pts}${e.combo ? ' 🔥 COMBO' : ''}`, e.actor === pid ? 'good' : e.target === pid ? 'bad' : 'neutral', 1600);
         sfx(e.actor === pid ? 'win' : e.target === pid ? 'lose' : 'draw');
-        if (e.actor === pid) { confetti([FAM[CARD[e.card].f].c, '#ffe27a', '#ffffff'], { n: e.combo ? 90 : 50 }); rumble('win'); setTimeout(() => tribun(e.good), 900); }
+        if (e.actor === pid) { confetti([FAM[CARD[e.card].f].c, '#ffe27a', '#ffffff'], { n: e.combo ? 90 : 50 }); rumble('win'); setTimeout(() => tribun(e.good, { card: e.card }), 900); }
         else if (e.target === pid) rumble('hit');
         favReact(e.fav, e.actor, e.target, e.anti);
         break;
@@ -577,7 +663,7 @@
         const steal = !e.stolen ? '' : e.actor === pid ? ` et te vole ${sn}` : e.target === pid ? ` et tu voles ${sn} à ${esc(nameOf(e.actor))}` : ` et vole ${sn} à ${esc(nameOf(e.actor))}`;
         flash(`🛡 ${nm(e.target)} ${verb(e.target, 'défends', 'défend')} !`, `${keep}${steal} · +${e.pts}${e.combo ? ' 🔥' : ''}`, e.target === pid ? 'good' : e.actor === pid ? 'bad' : 'neutral', 1900);
         sfx(e.target === pid ? 'win' : e.actor === pid ? 'lose' : 'draw');
-        if (e.target === pid) { confetti(['#7cc4ff', '#ffffff', FAM[CARD[e.card].f].c], { n: 50 }); rumble('win'); setTimeout(() => tribun(e.good), 900); }
+        if (e.target === pid) { confetti(['#7cc4ff', '#ffffff', FAM[CARD[e.card].f].c], { n: 50 }); rumble('win'); setTimeout(() => tribun(e.good, { card: e.card }), 900); }
         else if (e.actor === pid) rumble(e.stolen ? 'steal' : 'hit');
         favReact(e.fav, e.target, e.actor, e.anti);
         break;
@@ -1166,6 +1252,11 @@
         if (HOST) { closeModal(); const r = E.startWarmup(HOST.s, window.Quiz.make(KIT, 5), Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
       case 'qans': warmupAnswer(b); break;
       case 'solo': openSolo(); break;
+      case 'rec': toggleRecord(b); break;
+      case 'play': playRecording(b.dataset.k, { crowd: true }); break;
+      case 'delrec':
+        if (confirm('Supprimer ton enregistrement de cet argument ?')) { VDB.del(b.dataset.k).then(() => { recKeys.delete(b.dataset.k); refreshVoiceTools(b.dataset.k); }); }
+        break;
       case 'reload': {
         try { const regs = await navigator.serviceWorker.getRegistrations(); await Promise.all(regs.map(r => r.update())); } catch (e) { /* rien */ }
         location.reload();
@@ -1248,6 +1339,8 @@
         break;
       case 'close':
         stopTribun();
+        if (rec) rec.mr.stop();
+        if (recAudio) recAudio.pause();
         closeModal();
         if (!me.room && (params.has('quiz') || location.hash === '#quiz')) history.replaceState(null, '', location.pathname);
         break;
