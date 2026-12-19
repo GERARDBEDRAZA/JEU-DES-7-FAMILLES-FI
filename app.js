@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 13;   // à augmenter à chaque mise à jour (comme VERSION dans sw.js)
+  const APP_VERSION = 14;   // à augmenter à chaque mise à jour (comme VERSION dans sw.js)
   const E = window.Engine;
   const KIT = window.KIT;
   const CARD = Object.fromEntries(KIT.cartes.map(c => [c.id, c]));
@@ -775,6 +775,7 @@
         `<button class="btn primary big" data-act="create">Créer une partie</button>
         <div class="join-row"><input id="code" maxlength="4" placeholder="CODE" autocapitalize="characters" autocomplete="off"><button class="btn" data-act="join">Rejoindre</button></div>`}
       <div class="join-row"><button class="btn" data-act="solo">🎯 Réviser seul (quiz)</button><button class="btn" data-act="shareQuiz" aria-label="Partager le lien du quiz">📤</button></div>
+      <a class="btn tournee-link" href="tournee.html">🚐 Tournée de campagne <small>· nouveau jeu de course</small></a>
       <button class="btn ghost" data-act="cards">📚 Consulter les 42 cartes</button>
       <details class="rules"><summary>Règles express</summary>
         <ol>
