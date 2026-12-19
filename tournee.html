@@ -48,6 +48,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 .durs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .durs button{border:2px solid #fff;border-radius:12px;background:transparent;padding:10px 4px;font-weight:800}
 .durs button.on{background:#fff;color:var(--ink)}
+.paces button{display:flex;flex-direction:column;align-items:center;gap:2px}
+.paces small{font-weight:600;font-size:.72rem;opacity:.8}
 .alert{border:2px solid var(--yel);color:var(--yel);border-radius:12px;padding:8px 12px;font-size:.9rem}
 a{color:var(--cyan)}
 /* HUD */
@@ -145,6 +147,13 @@ a{color:var(--cyan)}
   function mulberry(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
   const shuffle = (arr, r) => { const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 
+  const PACES = {
+    pilote:   { label: '🏎 Pilote',      sub: 'rapide',     k: 1.3 },
+    militant: { label: '🚐 Militant·e',  sub: 'normal',     k: 1.0 },
+    retraite: { label: '🧓 Retraité·e',  sub: 'tranquille', k: 0.65 }
+  };
+  let pace = PACES[gget('tc-pace')] ? gget('tc-pace') : 'militant';
+  const paceBtns = (cur, act, disabled) => `<div class="durs paces">${Object.entries(PACES).map(([k, p]) => `<button class="${cur === k ? 'on' : ''}" data-act="${act}" data-p="${k}" ${disabled ? 'disabled' : ''}>${p.label}<small>${p.sub}</small></button>`).join('')}</div>`;
   let pid = load('tc-pid', null); if (!pid) { pid = rid(10); save('tc-pid', pid); }
   let myName = gget('7f-name') || '';
   const $ = id => document.getElementById(id);
@@ -228,7 +237,7 @@ a{color:var(--cyan)}
     try { net = await connect(code, onMsg); }
     catch (e) { $screen.innerHTML = `<div class="wrap"><p class="alert">Connexion impossible (${esc(e.message)}).</p><button class="btn" data-act="menu">Retour</button></div>`; return; }
     history.replaceState(null, '', location.pathname + '?room=' + code);
-    if (host) { lobby = { room: code, hostId: pid, phase: 'lobby', dur: 180, players: [{ id: pid, name: myName }], race: null }; sendLobby(); }
+    if (host) { lobby = { room: code, hostId: pid, phase: 'lobby', dur: 180, pace, players: [{ id: pid, name: myName }], race: null }; sendLobby(); }
     else net.send({ t: 'hello', pid, name: myName });
     clearInterval(beat);
     beat = setInterval(() => {
@@ -241,7 +250,7 @@ a{color:var(--cyan)}
   /* ───────── écrans ───────── */
   function renderMenu(msg) {
     G.running = false; showHud(false);
-    const best = Number(gget('tc-best') || 0);
+    const best = Number(gget('tc-best-' + pace) || 0);
     $screen.hidden = false;
     $screen.innerHTML = `<div class="wrap">
       <div class="logo">Tournée<br>de campagne</div>
@@ -252,8 +261,10 @@ a{color:var(--cyan)}
       ${urlRoom ? `<button class="btn primary" data-act="join">Rejoindre la course ${esc(urlRoom)}</button>` : `
       <button class="btn primary" data-act="create">🏁 Créer une course à plusieurs</button>
       <div class="row"><input id="code" maxlength="4" placeholder="CODE" autocapitalize="characters"><button class="btn" data-act="join">Rejoindre</button></div>`}
+      <h3 style="margin:14px 0 6px">Vitesse</h3>
+      ${paceBtns(pace, 'pace', false)}
       <button class="btn cyan" data-act="solo">🚐 S’entraîner seul</button>
-      ${best ? `<p class="tag small">Ton record : <b>${best}</b> pts</p>` : ''}
+      ${best ? `<p class="tag small">Ton record en ${PACES[pace].label} : <b>${best}</b> pts</p>` : ''}
       <div class="card"><h3>Comment jouer</h3><div class="legend">
         <span>👆</span><span>Glisse le pouce (ou touche à gauche / à droite) pour changer de voie.</span>
         <span>🔴</span><span><b>Portique d’idée reçue</b> : place-toi dans la voie du bon argument (◀ ▲ ▶).</span>
@@ -276,6 +287,8 @@ a{color:var(--cyan)}
       <p class="tag small">Les autres scannent ce QR code pour rejoindre.</p>
       <h3>Durée</h3>
       <div class="durs">${[120, 180, 300].map(s => `<button class="${lobby.dur === s ? 'on' : ''}" data-act="dur" data-s="${s}" ${isHost ? '' : 'disabled'}>${s / 60} min</button>`).join('')}</div>
+      <h3>Vitesse ${isHost ? '' : '<small class="small">(choisie par l’organisateur)</small>'}</h3>
+      ${paceBtns(lobby.pace || 'militant', 'lpace', !isHost)}
       <h3>Pilotes (${lobby.players.length}/8)</h3>
       <ul class="plist">${lobby.players.map(p => `<li><span>${esc(p.name)}${p.id === pid ? ' (toi)' : ''}</span><span>${p.id === lobby.hostId ? '🏁' : '🚐'}</span></li>`).join('')}</ul>
       ${isHost ? `<button class="btn primary" data-act="go" ${lobby.players.length < 1 ? 'disabled' : ''}>🚦 Lancer la course</button>` : '<p class="tag">L’organisateur va lancer la course…</p>'}
@@ -290,13 +303,13 @@ a{color:var(--cyan)}
     const mine = { pid, name: myName, score: G.score };
     const rows = Object.values(Object.assign({}, finals, { [pid]: mine })).sort((a, b) => b.score - a.score);
     const rank = rows.findIndex(r => r.pid === pid) + 1;
-    const best = Math.max(Number(gget('tc-best') || 0), G.score); gset('tc-best', String(best));
+    const best = Math.max(Number(gget('tc-best-' + G.pace) || 0), G.score); gset('tc-best-' + G.pace, String(best));
     const conv = G.conv.map((v, i) => `<span title="${esc(FAM[i].nom)}" style="display:inline-block;width:12%;height:10px;border-radius:4px;margin-right:2%;background:linear-gradient(90deg,${FAM[i].c} ${Math.min(100, v)}%,rgba(255,255,255,.15) ${Math.min(100, v)}%)"></span>`).join('');
     $screen.hidden = false;
     $screen.innerHTML = `<div class="wrap">
       <div class="logo" style="font-size:1.9rem">Fin de tournée</div>
       <div class="res-big">${G.score}</div>
-      <p class="tag">${rows.length > 1 ? `${rank === 1 ? '🏆' : ''} ${rank}<sup>e</sup> sur ${rows.length}` : ''} · record : ${best}</p>
+      <p class="tag">${PACES[G.pace].label} · ${rows.length > 1 ? `${rank === 1 ? '🏆' : ''} ${rank}<sup>e</sup> sur ${rows.length} · ` : ''}record : ${best}</p>
       ${rows.length > 1 ? `<ul class="plist rank">${rows.map((r, i) => `<li class="${r.pid === pid ? 'me' : ''}"><span>${i + 1}. ${esc(r.name)}</span><b>${r.score}</b></li>`).join('')}</ul>` : ''}
       <div class="stats">
         <div><b>${s.gOk}/${s.gOk + s.gKo}</b>idées reçues neutralisées</div>
@@ -333,9 +346,9 @@ a{color:var(--cyan)}
   const playerY = () => H * 0.6;
 
   const G = { running: false, over: false };
-  function newGame(seed, dur) {
+  function newGame(seed, dur, pc) {
     Object.assign(G, {
-      running: true, over: false, seed, dur, rng: mulberry(seed),
+      running: true, over: false, seed, dur, rng: mulberry(seed), pace: PACES[pc] ? pc : 'militant', k: (PACES[pc] || PACES.militant).k,
       t: 0, d: 0, speed: 0, lane: 1, x: 0, score: 0, mult: 1, chain: 0, stock: 0, conv: [0, 0, 0, 0, 0, 0, 0],
       objs: [], planned: -1, lastDistrict: -1, boostUntil: 0, slowUntil: 0, megaUntil: 0, shake: 0,
       parts: [], pops: [], wrong: [], gateObj: null,
@@ -397,8 +410,8 @@ a{color:var(--cyan)}
   function step(dt) {
     G.t += dt;
     const lap = Math.floor(G.d / LAP);
-    let v = 21 + lap * 2.5;
-    if (G.t < G.boostUntil) v += 9;
+    let v = (21 + lap * 2.5) * G.k;
+    if (G.t < G.boostUntil) v += 9 * G.k;
     if (G.t < G.slowUntil) v *= 0.45;
     // zone de lecture avant un portique : on ralentit un peu
     const g = G.objs.find(o => o.type === 'gate' && !o.done && o.z > G.d && o.z - G.d < 175);
@@ -413,7 +426,7 @@ a{color:var(--cyan)}
     const L = cur();
     for (const o of G.objs) {
       if (o.done) continue;
-      if (o.type === 'car') o.z += o.v * dt;
+      if (o.type === 'car') o.z += o.v * G.k * dt;
       const dz = o.z - G.d;
       if (o.type === 'banner' && dz <= 0) { o.done = true; banner(o.f); }
       else if (o.type === 'tract' && Math.abs(dz) < 2.2 && o.lane === L) {
@@ -679,7 +692,7 @@ a{color:var(--cyan)}
   function startRace(race) {
     for (const k in others) delete others[k];
     for (const k in finals) delete finals[k];
-    newGame(race.seed, race.dur);
+    newGame(race.seed, race.dur, race.pace);
     G.race = race;
     G.startAt = race.t0 ? race.t0 + clockOffset : Date.now() + 3200;
     lastCount = null; last = 0;
@@ -712,7 +725,9 @@ a{color:var(--cyan)}
     const nameIn = $('name');
     const readName = () => { const n = (nameIn ? nameIn.value : myName).trim().slice(0, 20); if (!n) { if (nameIn) nameIn.focus(); return null; } myName = n; gset('7f-name', n); return n; };
     audio();
-    if (a === 'solo') { if (nameIn && !readName()) return; if (!myName) myName = 'Moi'; closeNet(); startRace({ seed: Math.floor(Math.random() * 1e9), dur: 120 }); }
+    if (a === 'solo') { if (nameIn && !readName()) return; if (!myName) myName = 'Moi'; closeNet(); startRace({ seed: Math.floor(Math.random() * 1e9), dur: 120, pace }); }
+    else if (a === 'pace') { if (nameIn) myName = nameIn.value.trim().slice(0, 20); pace = b.dataset.p; gset('tc-pace', pace); renderMenu(); }
+    else if (a === 'lpace' && isHost) { lobby.pace = b.dataset.p; sendLobby(); }
     else if (a === 'create') { if (!readName()) return; enterRoom(roomCode(), true); }
     else if (a === 'join') {
       if (!readName()) return;
@@ -722,7 +737,7 @@ a{color:var(--cyan)}
     }
     else if (a === 'dur' && isHost) { lobby.dur = Number(b.dataset.s); sendLobby(); }
     else if (a === 'go' && isHost) {
-      lobby.phase = 'race'; lobby.race = { seed: Math.floor(Math.random() * 1e9), dur: lobby.dur, t0: Date.now() + 4000 };
+      lobby.phase = 'race'; lobby.race = { seed: Math.floor(Math.random() * 1e9), dur: lobby.dur, pace: lobby.pace || 'militant', t0: Date.now() + 4000 };
       sendLobby(); startRace(Object.assign({}, lobby.race, { t0: lobby.race.t0 }));
     }
     else if (a === 'again' && isHost) { lobby.phase = 'lobby'; lobby.race = null; G.over = false; sendLobby(); renderLobby(); }
