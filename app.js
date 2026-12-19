@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const APP_VERSION = 11;   // à augmenter à chaque mise à jour (comme VERSION dans sw.js)
+  const APP_VERSION = 12;   // à augmenter à chaque mise à jour (comme VERSION dans sw.js)
   const E = window.Engine;
   const KIT = window.KIT;
   const CARD = Object.fromEntries(KIT.cartes.map(c => [c.id, c]));
@@ -146,25 +146,64 @@
     return vs.find(v => /thomas|daniel|henri|paul|nicolas|male|homme/i.test(v.name)) || vs.find(v => /fr-FR/i.test(v.lang)) || vs[0] || null;
   }
   if ('speechSynthesis' in window) { try { speechSynthesis.getVoices(); speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices(); } catch (e) { /* rien */ } }
+  /* Lecture robuste :
+     - on garde une référence aux phrases (sinon certains navigateurs les « oublient » en route) ;
+     - on n'appelle cancel() que si une lecture est en cours, puis on attend un instant (bug de Chrome) ;
+     - on relance régulièrement la synthèse (Chrome s'interrompt sur les textes longs) ;
+     - en cas d'échec, on le dit au lieu de rester muet. */
+  let speakQueue = [], keepAlive = null, speakingBtn = null;
+  function stopTribun() {
+    try { speechSynthesis.cancel(); } catch (e) { /* rien */ }
+    speakQueue = []; clearInterval(keepAlive); keepAlive = null;
+    if (speakingBtn) { speakingBtn.textContent = speakingBtn.dataset.label || '🎤 Écouter en mode tribun'; speakingBtn = null; }
+  }
   function tribun(text, opts) {
-    if (!voiceOn || !text || !('speechSynthesis' in window)) return;
     opts = opts || {};
-    try {
-      speechSynthesis.cancel();
-      const v = frVoice();
-      const parts = (text.match(/[^.!?:;]+[.!?:;…]*/g) || [text]).map(t => t.trim()).filter(Boolean);
-      parts.forEach((t, i) => {
+    if (!text) return false;
+    if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+      if (opts.user) toast('🔇 La lecture vocale n’est pas disponible dans ce navigateur. Ouvre le jeu dans Chrome (Android) ou Safari (iPhone).', 'info', 4500);
+      return false;
+    }
+    if (!voiceOn && !opts.user) return false;
+    const v = frVoice();
+    if (!v && opts.user && speechSynthesis.getVoices().length && !speechSynthesis.getVoices().some(x => /^fr/i.test(x.lang))) {
+      toast('Aucune voix française installée sur ce téléphone : la lecture risque d’être muette ou avec un accent. (Réglages → Synthèse vocale)', 'info', 5000);
+    }
+    const parts = (text.match(/[^.!?:;]+[.!?:;…]*/g) || [text]).map(t => t.trim()).filter(Boolean);
+    const go = () => {
+      speakQueue = parts.map((t, i) => {
         const u = new SpeechSynthesisUtterance(t);
         if (v) u.voice = v;
-        u.lang = 'fr-FR';
+        u.lang = (v && v.lang) || 'fr-FR';
         const last = i === parts.length - 1;
-        u.rate = last ? 0.82 : 0.9;      // débit posé, qui ralentit sur la chute
-        u.pitch = last ? 1.0 : 0.82;     // voix grave, qui remonte pour finir
+        u.rate = last ? 0.85 : 0.92;      // débit posé, qui ralentit sur la chute
+        u.pitch = last ? 1.0 : 0.85;      // voix grave, qui remonte pour finir
         u.volume = 1;
-        if (last && opts.crowd !== false) u.onend = () => sfx('crowd');
-        speechSynthesis.speak(u);
+        if (last) u.onend = () => { clearInterval(keepAlive); keepAlive = null; if (opts.crowd !== false) sfx('crowd'); if (speakingBtn) { speakingBtn.textContent = speakingBtn.dataset.label; speakingBtn = null; } };
+        u.onerror = ev => {
+          clearInterval(keepAlive); keepAlive = null;
+          if (opts.user && ev && ev.error && ev.error !== 'interrupted' && ev.error !== 'canceled') toast('🔇 Lecture impossible (' + esc(ev.error) + '). Vérifie le volume et le mode silencieux.', 'info', 4500);
+          if (speakingBtn) { speakingBtn.textContent = speakingBtn.dataset.label; speakingBtn = null; }
+        };
+        return u;
       });
-    } catch (e) { /* synthèse indisponible */ }
+      speakQueue.forEach(u => speechSynthesis.speak(u));
+      clearInterval(keepAlive);
+      keepAlive = setInterval(() => { try { if (speechSynthesis.speaking && !speechSynthesis.paused) { speechSynthesis.pause(); speechSynthesis.resume(); } else if (!speechSynthesis.speaking && !speechSynthesis.pending) { clearInterval(keepAlive); keepAlive = null; } } catch (e) { /* rien */ } }, 9000);
+    };
+    try {
+      if (speechSynthesis.speaking || speechSynthesis.pending) { speechSynthesis.cancel(); setTimeout(go, 120); }
+      else go();   // appel direct : il reste rattaché au toucher de l'utilisateur (indispensable sur iPhone)
+      if (speechSynthesis.paused) speechSynthesis.resume();
+    } catch (e) { if (opts.user) toast('🔇 Lecture impossible sur ce navigateur.', 'info'); return false; }
+    return true;
+  }
+  /* iPhone : la première lecture doit partir d'un toucher. On « déverrouille » la voix au premier appui. */
+  let voiceUnlocked = false;
+  function unlockVoice() {
+    if (voiceUnlocked || !('speechSynthesis' in window)) return;
+    voiceUnlocked = true;
+    try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } catch (e) { /* rien */ }
   }
   const sfx = k => { try { SFX[k](); } catch (e) { /* rien */ } };
 
@@ -779,6 +818,7 @@
   /* ── Réviser seul (depuis l'accueil) ── */
   let SOLO = null;
   function openSolo() {
+    if (!window.Quiz) { toast('⚠️ Le fichier quiz.js est absent du site : il faut le déposer sur GitHub.', 'info', 5000); return; }
     SOLO = { qs: window.Quiz.make(KIT, 10), i: 0, good: 0, lock: false };
     soloRender();
   }
@@ -1083,7 +1123,7 @@
     if (!HOST) render();
   }
 
-  document.addEventListener('pointerdown', () => { if (!muted) audio(); }, { once: true });
+  document.addEventListener('pointerdown', () => { if (!muted) audio(); unlockVoice(); }, { once: true });
 
   document.addEventListener('click', async ev => {
     const b = ev.target.closest('[data-act]');
@@ -1122,7 +1162,8 @@
       case 'mode': if (HOST) { E.setSettings(HOST.s, { mode: b.dataset.m }); hostCommit(); } break;
       case 'chrono': if (HOST) { E.setSettings(HOST.s, { chrono: !HOST.s.settings.chrono }); hostCommit(); } break;
       case 'kick': if (HOST) { E.removePlayer(HOST.s, b.dataset.id); hostCommit(); } break;
-      case 'warmup': if (HOST) { closeModal(); const r = E.startWarmup(HOST.s, window.Quiz.make(KIT, 5), Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
+      case 'warmup': if (!window.Quiz) { toast('⚠️ Le fichier quiz.js est absent du site : il faut le déposer sur GitHub.', 'info', 5000); break; }
+        if (HOST) { closeModal(); const r = E.startWarmup(HOST.s, window.Quiz.make(KIT, 5), Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
       case 'qans': warmupAnswer(b); break;
       case 'solo': openSolo(); break;
       case 'reload': {
@@ -1138,7 +1179,13 @@
       }
       case 'sans': soloAnswer(b); break;
       case 'snext': SOLO.i++; SOLO.lock = false; soloRender(); break;
-      case 'say': tribun(b.dataset.t, { crowd: true }); break;
+      case 'say': {
+        if (speakingBtn === b) { stopTribun(); break; }
+        stopTribun();
+        b.dataset.label = b.dataset.label || b.textContent;
+        if (tribun(b.dataset.t, { crowd: true, user: true })) { speakingBtn = b; b.textContent = '⏹ Arrêter la lecture'; }
+        break;
+      }
       case 'throw': sendThrow(b.dataset.k); break;
       case 'ricAsk': {
         const err = E.canRic(S, pid); if (err) { toast(esc(err), 'info'); break; }
@@ -1153,7 +1200,7 @@
       case 'voice':
         voiceOn = !voiceOn; gset('7f-voice', voiceOn ? '1' : '0');
         b.textContent = '🎤 Voix du tribun : ' + (voiceOn ? 'oui' : 'non');
-        if (voiceOn) tribun('Mes chers amis, le jeu des sept familles est ouvert !', { crowd: true }); else if ('speechSynthesis' in window) speechSynthesis.cancel();
+        if (voiceOn) tribun('Mes chers amis, le jeu des sept familles est ouvert !', { crowd: true, user: true }); else stopTribun();
         break;
       case 'start': if (HOST) { const r = E.start(HOST.s, KIT, Math.random, Date.now()); if (!r.ok) toast(esc(r.err), 'info'); hostCommit(); } break;
       case 'replay': if (HOST) { E.start(HOST.s, KIT, Math.random, Date.now()); hostCommit(); } break;
@@ -1200,6 +1247,7 @@
         if (rumbleOn) { tapHaptic(); rumble('light'); }
         break;
       case 'close':
+        stopTribun();
         closeModal();
         if (!me.room && (params.has('quiz') || location.hash === '#quiz')) history.replaceState(null, '', location.pathname);
         break;
